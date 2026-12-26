@@ -16,6 +16,7 @@ import { SlashCommandParser } from '../../../slash-commands/SlashCommandParser.j
 import { SlashCommand } from '../../../slash-commands/SlashCommand.js';
 import { ARGUMENT_TYPE, SlashCommandArgument, SlashCommandNamedArgument } from '../../../slash-commands/SlashCommandArgument.js';
 
+import { savedTranslation, syncTranslation, watchQuickEdits } from './corrections.js';
 import { instructions, modelSettings, replaceModelSettings, mountPreferences, variantFor } from './personalization.js';
 
 const DB_NAME = 'LLMtranslatorDB';
@@ -1594,7 +1595,7 @@ async function retranslateMessage(messageId, promptType, forceRetranslate = fals
     try {
         const originalText = substituteParams(message.mes, context.name1, message.name);
         const variant = variantFor(extensionSettings, context, originalText);
-        const existingTranslation = await getTranslationFromDB(messageKey(originalText, message));
+        const existingTranslation = await translationFor(message, originalText);
         if (controller.signal.aborted) throw makeCancelledError();
 
         let textToRetranslate, prompt;
@@ -1658,6 +1659,7 @@ async function retranslateMessage(messageId, promptType, forceRetranslate = fals
 
         // 원문 표시 백업 초기화 (재번역했으므로)
         delete message.extra.original_translation_backup;
+        syncTranslation(message);
 
         updateMessageBlock(messageId, message);
 
@@ -1738,6 +1740,7 @@ async function translateMessage(messageId, forceTranslate = false, source = 'man
 
         // [추가할 코드] 원문이 없거나 공백뿐이면 즉시 종료 (무한 루프 방지)
         if (!originalText || !originalText.trim()) return;
+        if (!forceTranslate && savedTranslation(message, originalText)) return;
 
         const variant = variantFor(extensionSettings, context, originalText);
         const key = cacheKey(originalText, variant);
@@ -1759,6 +1762,7 @@ async function translateMessage(messageId, forceTranslate = false, source = 'man
 
             // 원문 표시 백업 초기화 (새로 번역했으므로)
             delete message.extra.original_translation_backup;
+            syncTranslation(message);
 
             updateMessageBlock(messageId, message);
 			
@@ -2321,9 +2325,12 @@ async function editTranslation(messageId) {
 
     // 1. DB에서 원본 번역문 가져오기
     const originalMessageText = substituteParams(message.mes, context.name1, message.name);
+    const swipe = message.swipe_id;
+    const stillEditing = () => getContext().chat?.[messageId] === message && message.swipe_id === swipe &&
+        substituteParams(message.mes, context.name1, message.name) === originalMessageText;
     let originalDbTranslation;
     try {
-        originalDbTranslation = await getTranslationFromDB(messageKey(originalMessageText, message));
+        originalDbTranslation = await translationFor(message, originalMessageText);
         if (originalDbTranslation === null) {
             toastr.error('오류: 화면에는 번역문이 있으나 DB에서 원본을 찾을 수 없습니다.');
             return;
@@ -2371,16 +2378,18 @@ async function editTranslation(messageId) {
     // 저장 버튼
     saveButton.on('click', async function () {
         const newText = editTextarea.val();
-        if (getContext().chat?.[messageId] !== message) return;
+        if (!stillEditing()) return;
         const originalTextForDbKey = messageKey(substituteParams(message.mes, context.name1, message.name), message);
 
         // 삭제 로직
         if (newText.trim() === "") {
             try {
                 await deleteTranslationByOriginalText(originalTextForDbKey);
+                if (!stillEditing()) return;
                 delete message.extra.display_text;
                 delete message.extra.original_translation_backup;
                 delete message.extra.lltVariant;
+                syncTranslation(message);
                 await updateMessageBlock(messageId, message);
                 await context.saveChat();
                 toastr.success('번역문이 삭제되었습니다.');
@@ -2394,15 +2403,19 @@ async function editTranslation(messageId) {
             try {
                 // DB 업데이트
                 await addTranslationToDB(originalTextForDbKey, newText);
+                if (!stillEditing()) return;
 
                 // 화면 표시 업데이트
                 message.extra.display_text = newText;
+                message.extra.original_text_for_translation = originalMessageText;
                 delete message.extra.original_translation_backup;
+                syncTranslation(message);
 
                 await updateMessageBlock(messageId, message);
                 await context.saveChat();
                 
                 // UI 이벤트 발송
+                if (stillEditing()) refreshPreferences.recordEdit(message, originalMessageText, originalDbTranslation, newText);
                 emitTranslationUIUpdate(messageId, 'edit_save');
                 toastr.success('번역문이 수정되었습니다.');
 
@@ -2718,6 +2731,15 @@ async function handleMessageEdit(messageId) {
 
 // 이벤트 핸들러 등록 함수
 function initializeEventHandlers() {
+    watchQuickEdits(getContext, (message, original, before, after, learn) => {
+        // QuickActions writes only the legacy plain key. Preserve that behavior
+        // for legacy messages and mirror personalized edits to their own key.
+        if (message.extra.lltVariant) {
+            addTranslationToDB(messageKey(original, message), after).catch(() =>
+                toastr.warning('수정본은 채팅에 남아 있지만 번역 캐시에 저장하지 못했어.'));
+        }
+        if (learn) refreshPreferences.recordEdit(message, original, before, after);
+    });
 
     const panel = $('#llt-panel');
     panel.on('change', '#llt-connection select, #llm_pl_enabled, #llm_auto_retry_enabled', updateSettingsSummary);
@@ -2893,11 +2915,15 @@ function initializeEventHandlers() {
             translationInProgress[messageId] = false;
         }
 
-        // 스와이프시 이전 번역문도 정리 (새 원문에 대한 번역을 위해)
+        // Keep edits saved with this swipe, including those made by QuickActions.
         const context = getContext();
         const message = context.chat[messageId];
         if (message?.extra?.display_text) {
-            delete message.extra.display_text;
+            const original = substituteParams(message.mes, context.name1, message.name);
+            const saved = savedTranslation(message, original);
+            if (saved) message.extra.display_text = saved;
+            else delete message.extra.display_text;
+            delete message.extra.original_translation_backup;
 
             // UI에서도 showing-original 플래그 초기화
             const messageBlock = $(`#chat .mes[mesid="${messageId}"]`);
@@ -2905,7 +2931,7 @@ function initializeEventHandlers() {
             textBlock.removeData('showing-original');
         }
 
-        handleIncomingMessage(messageId);
+        if (!message?.extra?.display_text) handleIncomingMessage(messageId);
     });
     eventSource.on(event_types.MESSAGE_UPDATED, handleMessageEdit);
 
@@ -3067,6 +3093,11 @@ function messageKey(text, message) {
     return cacheKey(text, variant);
 }
 
+// The saved swipe is authoritative for manual edits, even on another device.
+async function translationFor(message, original) {
+    return savedTranslation(message, original) ?? getTranslationFromDB(messageKey(original, message));
+}
+
 async function addTranslationToDB(originalText, translation) {
     const db = await openDB();
     const provider = extensionSettings.llm_provider;
@@ -3195,7 +3226,7 @@ async function getTranslationById(messageIdStr) {
 
     // 4. DB에서 해당 번역문 조회
     try {
-        const translation = await getTranslationFromDB(messageKey(originalText, message));
+        const translation = await translationFor(message, originalText);
 
         if (translation) {
             logDebug(`Translation found for message ID ${messageId}`);
@@ -3305,7 +3336,7 @@ async function getTranslationsInRange(startIdStr, endIdStr, includeOriginal = fa
 
         try {
             // DB에서 번역문 조회
-            const translation = await getTranslationFromDB(messageKey(originalText, message));
+            const translation = await translationFor(message, originalText);
 
             if (translation && translation.trim() !== '') {
                 // 번역문이 있는 경우
@@ -3445,6 +3476,7 @@ async function deleteTranslationById(messageIdStr, swipeNumberStr) {
             delete message.extra.display_text;
             delete message.extra.original_translation_backup;
             delete message.extra.lltVariant;
+            syncTranslation(message);
             await updateMessageBlock(messageId, message); // UI 업데이트
             await context.saveChat(); // 변경된 메시지 저장
             logDebug('UI display_text removed and chat saved.');
@@ -4717,9 +4749,9 @@ class PresetManager {
         let translation = null;
         let sourceTag = '';
         const storedKey = extra.original_text_for_translation;
-        if (storedKey) translation = await getTranslationFromDB(messageKey(storedKey, message));
+        if (storedKey) translation = await translationFor(message, storedKey);
         if (!translation && (!storedKey || storedKey !== originalText)) {
-            translation = await getTranslationFromDB(messageKey(originalText, message));
+            translation = await translationFor(message, originalText);
         }
         if (!translation && extra.display_text) {
             translation = plExtractTranslationFromDisplayText(extra.display_text);

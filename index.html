@@ -97,7 +97,33 @@
                         </template>
                     </section>
                     <section id="llt-terms" hidden>
-                        <small>자동 저장 · 원문에 나온 용어만 보내고 캐릭터 용어를 우선해. 입력 번역은 반대로 적용돼.</small>
+                        <small>캐릭터 용어가 공통 용어보다 우선해. 입력 번역은 반대로 적용돼.</small>
+                        <small>자동은 영문을 단어 단위로, 한글·한자·가나를 부분 일치로 찾아.</small>
+                        <details id="llt-review" class="llt-group">
+                            <summary>교정 제안 <output aria-live="polite"></output></summary>
+                            <div class="llt-fields">
+                                <div class="llt-heading">
+                                    <label><input type="checkbox" role="switch" data-learn>반복 교정 기록</label>
+                                    <button type="button" class="menu_button" data-clear>기록 비우기</button>
+                                </div>
+                                <small>서로 다른 메시지 3개에서 같은 표현을 고치면 여기에 제안이 떠. 원어와 번역어를 확인한 뒤 등록하면 캐릭터 용어집에 저장돼.</small>
+                                <div data-suggestions></div>
+                            </div>
+                        </details>
+                        <template id="llt-suggestion">
+                            <div class="llt-fields llt-suggestion">
+                                <strong></strong>
+                                <div class="llt-heading">
+                                    <input type="text" class="text_pole" placeholder="원어 입력" aria-label="제안 원어">
+                                    <span>→</span>
+                                    <input type="text" class="text_pole" placeholder="번역어" aria-label="제안 번역어">
+                                </div>
+                                <div class="llt-heading">
+                                    <button type="button" class="menu_button" data-dismiss>다시 제안 안 함</button>
+                                    <button type="button" class="menu_button" data-accept>용어집에 등록</button>
+                                </div>
+                            </div>
+                        </template>
                         <fieldset class="llt-group" data-llt-book="local" aria-label="캐릭터 용어집">
                             <div class="llt-fields">
                                 <div class="llt-heading">
@@ -127,6 +153,11 @@
                                 <input name="source" class="text_pole" type="text" placeholder="원어">
                                 <span aria-hidden="true">→</span>
                                 <input name="target" class="text_pole" type="text" placeholder="번역어">
+                                <select class="text_pole" title="일치 방식">
+                                    <option value="auto">자동</option>
+                                    <option value="word">단어</option>
+                                    <option value="part">부분</option>
+                                </select>
                                 <button type="button" class="menu_button" title="용어 삭제" aria-label="용어 삭제"><i class="fa-solid fa-trash"></i></button>
                             </div>
                         </template>

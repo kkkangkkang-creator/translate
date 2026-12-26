@@ -1,3 +1,5 @@
+import { matchesTerm, rememberEdit, threshold } from './corrections.js';
+
 // Keep private translation preferences separate from portable model presets.
 const RULES = 'character_rule_prompts';
 const PROFILES = 'translationProfiles';
@@ -65,7 +67,7 @@ function termMap(book) {
     for (const row of book.rows || []) {
         const source = row.source.trim();
         const target = row.target.trim();
-        if (source && target) map.set(source.toLowerCase(), [source, target]);
+        if (source && target) map.set(source.toLowerCase(), [source, target, row.match]);
     }
     return map;
 }
@@ -95,8 +97,9 @@ export function instructions(settings, ctx, text, input = false) {
         if (book.enabled !== false) for (const [id, pair] of termMap(book)) merged.set(id, pair);
     }
     const haystack = text.toLowerCase();
-    const pairs = [...merged.values()].map(([a, b]) => input ? [b, a] : [a, b])
-        .filter(([from]) => haystack.includes(from.toLowerCase()))
+    const pairs = [...merged.values()].map(([a, b, mode]) => input ? [b, a, mode] : [a, b, mode])
+        .filter(([from, , mode]) => matchesTerm(haystack, from.toLowerCase(), mode))
+        .map(([a, b]) => [a, b])
         .sort(([a], [b]) => b.length - a.length);
     if (pairs.length) parts.push('[Glossary — use these source/target pairs where relevant, preferring longer matches]\n' + JSON.stringify(pairs));
     return parts.join('\n\n');
@@ -497,6 +500,13 @@ export function mountPreferences(drawer, settings, getContext, saveSettings, sav
                         commit();
                     };
                 }
+                const match = el.querySelector('select');
+                match.value = row.match || 'auto';
+                match.setAttribute('aria-label', (i + 1) + '번 용어 일치 방식');
+                match.onchange = () => {
+                    row.match = match.value;
+                    commit();
+                };
                 el.querySelector('button').setAttribute('aria-label', (i + 1) + '번 용어 삭제');
                 el.querySelector('button').onclick = async () => {
                     const version = generation;
@@ -524,6 +534,91 @@ export function mountPreferences(drawer, settings, getContext, saveSettings, sav
         draw();
     }
 
+    const review = find('#llt-review');
+    const localBook = find('[data-llt-book="local"]');
+    function renderReview(state) {
+        review.hidden = !state.key;
+        const list = state.profile.corrections || [];
+        const ready = list.filter(c => !c.dismissed && c.seen.length >= threshold);
+        const count = ready.length;
+        const tab = find('[aria-controls="llt-terms"]');
+        tab.textContent = count ? '용어집 ' + count : '용어집';
+        review.querySelector('output').textContent = count + '개';
+        const toggle = review.querySelector('[data-learn]');
+        toggle.checked = state.profile.learnEdits !== false;
+        toggle.onchange = () => {
+            if (!valid() || !state.key) return;
+            profile().learnEdits = toggle.checked;
+            saveSettings();
+        };
+        const clear = review.querySelector('[data-clear]');
+        clear.disabled = !list.length;
+        const revision = generation;
+        const active = () => revision === generation && valid() && state.key;
+        clear.onclick = async () => {
+            if (!await popup('이 캐릭터의 교정 기록과 숨긴 제안을 비울까? 등록한 용어는 그대로 남아.', types.CONFIRM) || !active()) return;
+            delete profile().corrections;
+            saveSettings();
+            renderReview(read(settings, getContext()));
+            toggle.focus();
+        };
+        const holder = review.querySelector('[data-suggestions]');
+        holder.replaceChildren();
+        const known = new Map([...termMap(state.common), ...termMap(state.local)]);
+        for (const entry of ready) {
+            const row = find('#llt-suggestion').content.firstElementChild.cloneNode(true);
+            row.querySelector('strong').textContent = entry.from + ' → ' + entry.to + ' · ' + entry.seen.length + '회';
+            const [source, target] = row.querySelectorAll('input');
+            const candidates = [...known.values()].filter(([,value]) => value === entry.from);
+            source.value = candidates.length === 1 ? candidates[0][0] : entry.literal ? entry.from : entry.hint || '';
+            if (source.value === entry.hint) row.querySelector('strong').textContent += ' · 원어 추정';
+            target.value = entry.to;
+            const accept = row.querySelector('[data-accept]');
+            const update = () => { accept.disabled = !source.value.trim() || !target.value.trim(); };
+            source.oninput = target.oninput = update;
+            update();
+            function finish() {
+                saveSettings();
+                renderReview(read(settings, getContext()));
+                (holder.querySelector('input') || review.querySelector('summary')).focus();
+            }
+            row.querySelector('[data-dismiss]').onclick = () => {
+                if (!active()) return;
+                entry.dismissed = true;
+                finish();
+            };
+            accept.onclick = async () => {
+                if (!active() || !list.includes(entry)) return;
+                const name = source.value.trim(), value = target.value.trim();
+                if (!name || !value) return;
+                const key = name.toLowerCase();
+                const book = profile().glossary ??= { rows: [] };
+                const rows = book.rows ??= [];
+                const existing = rows.findLast(r => r.source.trim().toLowerCase() === key);
+                if (existing && existing.target.trim() !== value) {
+                    if (!await popup('캐릭터 용어집에 같은 원어가 있어. 번역어를 바꿀까?', types.CONFIRM)) return;
+                    if (!active() || !list.includes(entry) || profile().glossary !== book) return;
+                }
+                if (existing) existing.target = value;
+                else rows.push({source: name, target: value});
+                list.splice(list.indexOf(entry), 1);
+                renderBook(localBook, read(settings, getContext()));
+                finish();
+                toastr.success(book.enabled === false ? '저장했어. 캐릭터 용어집을 켜면 적용돼.' : '캐릭터 용어집에 저장했어.');
+            };
+            holder.append(row);
+        }
+    }
+
+    // Refresh only this section. An edit must not close an open rule or voice form.
+    refresh.recordEdit = (message, original, before, after) => {
+        const ctx = getContext();
+        if (!characterKey(ctx) || !valid() || !ctx.chat.includes(message)) return;
+        if (!rememberEdit(profile(), ctx, message, original, before, after)) return;
+        saveSettings();
+        renderReview(read(settings, ctx));
+    };
+
     function refresh() {
         generation++;
         current = scopeId();
@@ -535,6 +630,7 @@ export function mountPreferences(drawer, settings, getContext, saveSettings, sav
         find('#llt-scope').textContent = state.key ? [name, ctx.chatId].filter(Boolean).join('  /  ') : '캐릭터를 선택해 줘';
         root.querySelectorAll('[data-llt-rule]').forEach(panel => renderRule(panel, state));
         renderVoices(state);
+        renderReview(state);
         root.querySelectorAll('[data-llt-book]').forEach(panel => renderBook(panel, state));
     }
     root.querySelectorAll('[data-expand]').forEach(button => {
