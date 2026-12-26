@@ -6,7 +6,6 @@ import {
     saveSettingsDebounced,
     substituteParams,
     updateMessageBlock,
-    callPopup,
 } from '../../../../script.js';
 
 import { extension_settings, getContext, saveMetadataDebounced } from '../../../extensions.js';
@@ -17,13 +16,14 @@ import { SlashCommandParser } from '../../../slash-commands/SlashCommandParser.j
 import { SlashCommand } from '../../../slash-commands/SlashCommand.js';
 import { ARGUMENT_TYPE, SlashCommandArgument, SlashCommandNamedArgument } from '../../../slash-commands/SlashCommandArgument.js';
 
+import { instructions, modelSettings, replaceModelSettings, mountPreferences, variantFor } from './personalization.js';
+
 const DB_NAME = 'LLMtranslatorDB';
 const STORE_NAME = 'translations';
-const METADATA_BACKUP_KEY = 'llmTranslationCacheBackup'; // 메타데이터 백업 키
-const RULE_PROMPT_KEY = 'llmRulePrompt'; // 규칙 프롬프트 메타데이터 키
-const CHAR_RULE_PROMPT_KEY = 'character_rule_prompts'; // 캐릭터별 규칙 프롬프트 설정 키
+let refreshPreferences;
 const extensionName = "llm-translator-custom";
-const extensionFolderPath = `scripts/extensions/third-party/${extensionName}`;
+// Keep the original settings key above, even if the installation folder changes.
+const extensionFolderPath = new URL('.', import.meta.url).href.replace(/\/$/, '');
 const DEBUG_MODE = false; // 디버그 로그 활성화 플래그
 
 // [변경] 마스킹 패턴 상수 (단일 고정)
@@ -73,7 +73,6 @@ const outgoingTypes = [autoModeOptions.ALL, autoModeOptions.USER]; // 유저 메
 
 // [수정] defaultSettings 상수 (auto_translate_new_messages 제거, auto_mode 추가)
 const defaultSettings = {
-    translation_display_mode: 'disabled',
     llm_provider: 'openai',
     llm_model: 'gpt-4o-mini',
     provider_model_history: {
@@ -94,7 +93,6 @@ const defaultSettings = {
     auto_retry_backoff: 'fixed', // 간격 방식: fixed(고정) | linear(배수 증가) | exponential(지수 증가)
     show_input_translate_button: false,
     auto_mode: autoModeOptions.NONE, // [변경] 기본값: 사용 안 함
-    force_sequential_matching: false,
     hide_legacy_translate_button: false,
     hide_toggle_button: false,
     hide_new_translate_button: true,
@@ -185,7 +183,6 @@ const defaultSettings = {
     llm_prefill_toggle: false,
     llm_prefill_content: 'Understood. Executing the translation as instructed. Here is the translation:',
     user_defined_regexes: [],
-    user_no_fold_regexes: [],
     selected_translation_prompt_id: null,
     selected_translation_prompt: null,
     context_message_count: 5,
@@ -249,10 +246,11 @@ const defaultSettings = {
 // 기본 설정 로드, UI 초기화
 // 기본 설정 로드, UI 초기화
 function loadSettings() {
+    const updateProxy = () => $('#llt-panel .llt-proxy').toggle($('#llm_use_reverse_proxy').prop('checked'));
     // 1. 기본 설정(Top-level) 불러오기
     for (const key in defaultSettings) {
         if (!extensionSettings.hasOwnProperty(key)) {
-            extensionSettings[key] = defaultSettings[key];
+            extensionSettings[key] = simpleDeepClone(defaultSettings[key]);
         }
     }
 
@@ -331,8 +329,6 @@ function loadSettings() {
 
     // [변경] 새 메시지 자동 번역 모드 설정 (드롭다운)
     $('#llm_auto_mode').val(extensionSettings.auto_mode);
-    
-    $('#force_sequential_matching').prop('checked', extensionSettings.force_sequential_matching);
 
     // llmContext 설정 로드
     $('#llm_context_message_count').val(extensionSettings.context_message_count || 5);
@@ -342,6 +338,8 @@ function loadSettings() {
 
     // 리버스 프록시 설정 로드
     $('#llm_use_reverse_proxy').prop('checked', extensionSettings.use_reverse_proxy);
+    updateProxy();
+    $('#llm_use_reverse_proxy').off('change.llt').on('change.llt', updateProxy);
     $('#llm_reverse_proxy_url').val(extensionSettings.reverse_proxy_url);
     $('#llm_reverse_proxy_password').val(extensionSettings.reverse_proxy_password);
 
@@ -361,23 +359,13 @@ function loadSettings() {
     $('#llm_pl_trigger').val(extensionSettings.paragraph_lookup_trigger || 'longpress');
     $('#llm_pl_font_size').val(extensionSettings.paragraph_lookup_font_size || 14);
 
-    const displayMode = extensionSettings.translation_display_mode || defaultSettings.translation_display_mode;
-    $('#translation_display_mode').val(displayMode);
-
-    // 규칙 프롬프트 로드
-    loadRulePrompt();
-
-    // 캐릭터별 규칙 프롬프트 로드
-    loadCharacterRulePrompt();
+    refreshPreferences?.();
+    updateButtonVisibility();
 
     // 사용자 정의 정규식 로드
     const userRegexes = extensionSettings.user_defined_regexes || [];
     $('#llm_user_regexes').val(userRegexes.join('\n'));
-	
-	// 접기 금지 정규식 로드
-    const userNoFoldRegexes = extensionSettings.user_no_fold_regexes || [];
-    $('#llm_user_no_fold_regexes').val(userNoFoldRegexes.join('\n'));
-	
+
     // 프롬프트 선택 상태 복원
     if (promptManager) {
         const savedPromptId = extensionSettings.selected_translation_prompt_id;
@@ -397,96 +385,6 @@ function loadSettings() {
     }
 }
 
-// 규칙 프롬프트 관리 함수
-function loadRulePrompt() {
-    const context = getContext();
-    if (context && context.chatMetadata) {
-        const rulePrompt = context.chatMetadata[RULE_PROMPT_KEY] || '';
-        $('#llm_rule_prompt').val(rulePrompt);
-    }
-}
-
-function saveRulePrompt() {
-    const context = getContext();
-    if (context) {
-        if (!context.chatMetadata) {
-            context.chatMetadata = {};
-        }
-        const rulePrompt = $('#llm_rule_prompt').val();
-        context.chatMetadata[RULE_PROMPT_KEY] = rulePrompt;
-        saveMetadataDebounced();
-    }
-}
-
-// 캐릭터별 규칙 프롬프트 관리 함수
-// 현재 선택된 캐릭터(또는 그룹)를 식별하는 키를 반환. 대상이 없으면 null.
-function getCharacterRuleKey() {
-    const context = getContext();
-    if (!context) return null;
-
-    // 그룹 채팅인 경우 그룹 단위로 저장
-    if (context.groupId) {
-        return `group:${context.groupId}`;
-    }
-
-    const chid = context.characterId;
-    if (chid === undefined || chid === null || chid === '') return null;
-
-    const character = context.characters?.[chid];
-    if (!character) return null;
-
-    // avatar 파일명이 가장 안정적인 식별자, 없으면 이름으로 폴백
-    return `char:${character.avatar || character.name}`;
-}
-
-function getCharacterRulePrompt() {
-    const key = getCharacterRuleKey();
-    if (!key) return '';
-    const store = extensionSettings[CHAR_RULE_PROMPT_KEY];
-    if (!store) return '';
-    return store[key] || '';
-}
-
-function loadCharacterRulePrompt() {
-    const textarea = $('#llm_char_rule_prompt');
-    if (!textarea.length) return;
-
-    const key = getCharacterRuleKey();
-    if (!key) {
-        // 캐릭터가 선택되지 않은 상태에서는 입력 비활성화
-        textarea.val('');
-        textarea.prop('disabled', true);
-        textarea.attr('placeholder', '캐릭터를 선택하면 캐릭터별 규칙을 입력할 수 있습니다.');
-        return;
-    }
-
-    textarea.prop('disabled', false);
-    textarea.attr('placeholder', '이 캐릭터의 모든 채팅에 적용될 번역 규칙을 입력하세요.');
-    textarea.val(getCharacterRulePrompt());
-}
-
-function saveCharacterRulePrompt() {
-    const key = getCharacterRuleKey();
-    if (!key) return;
-
-    if (!extensionSettings[CHAR_RULE_PROMPT_KEY]) {
-        extensionSettings[CHAR_RULE_PROMPT_KEY] = {};
-    }
-
-    const value = $('#llm_char_rule_prompt').val() || '';
-    if (value.trim() === '') {
-        // 빈 값은 저장하지 않고 제거하여 설정이 불필요하게 커지는 것을 방지
-        delete extensionSettings[CHAR_RULE_PROMPT_KEY][key];
-    } else {
-        extensionSettings[CHAR_RULE_PROMPT_KEY][key] = value;
-    }
-    saveSettingsDebounced();
-}
-
-// 프롬프트 관리는 이제 PromptManager 클래스에서 처리됩니다
-
-
-
 // 리버스 프록시 설정 저장
 function saveReverseProxySettings() {
     extensionSettings.use_reverse_proxy = $('#llm_use_reverse_proxy').is(':checked');
@@ -498,14 +396,14 @@ function saveReverseProxySettings() {
 // 파라미터 섹션 표시/숨김
 function updateParameterVisibility(provider) {
     // 모든 파라미터 그룹 숨기기
-    $('.parameter-group').hide();
+    $('#llt-panel .parameter-group').hide();
     
     // 선택된 공급자의 파라미터 그룹만 표시
     if (provider === 'openrouter' || provider === 'deepseek') {
         // [추가] OpenRouter는 OpenAI 파라미터 UI를 공유함
-        $('.openai_params').show();
+        $('#llt-panel .openai_params').show();
     } else {
-        $(`.${provider}_params`).show();
+        $(`#llt-panel .${provider}_params`).show();
     }
 }
 
@@ -525,10 +423,10 @@ function loadParameterValues(provider) {
 
     // 3. UI 요소 순회하며 값 적용
     // 주의: 찾을 때는 targetUiSuffix(openai)를 쓰지만, 값은 params(openrouter)에서 가져옴
-    $(`.${targetUiSuffix}_params input`).each(function () {
+    $(`#llt-panel .${targetUiSuffix}_params input`).each(function () {
         const input = $(this);
         // ID에서 접미사를 떼어내어 순수 파라미터 키(key)를 추출 (예: frequency_penalty_openai -> frequency_penalty)
-        const paramName = input.attr('id').replace(`_${targetUiSuffix}`, '');
+        const paramName = input.attr('id').replace(/^llt_param_/, '').replace(/_slider$/, '').replace(`_${targetUiSuffix}`, '');
 
         if (params.hasOwnProperty(paramName)) {
             const value = params[paramName];
@@ -544,27 +442,12 @@ function loadParameterValues(provider) {
         }
     });
 
-    // 공통 파라미터(Temperature, Max Length) 업데이트
-    ['max_length', 'temperature'].forEach(param => {
-        if (params.hasOwnProperty(param)) {
-            const value = params[param];
-            const input = $(`#${param}`);
-            if (input.length) {
-                input.val(value);
-                input.prev('.neo-range-slider').val(value);
-            }
-        }
-    });
 }
 
 // 선택된 공급자의 파라미터 값을 저장
 function saveParameterValues(provider) {
     // 1. [데이터 타겟] 저장할 대상 객체 복사 (OpenRouter 등)
     const params = { ...extensionSettings.parameters[provider] };
-
-    // 공통 파라미터 저장
-    params.max_length = parseInt($('#max_length').val());
-    params.temperature = parseFloat($('#temperature').val());
 
     // 2. [UI 소스] 값을 읽어올 화면 요소 결정
     let targetUiSuffix = provider;
@@ -574,9 +457,9 @@ function saveParameterValues(provider) {
 
     // 3. UI에서 값을 읽어서 params 객체에 저장
     // 화면의 OpenAI 슬라이더 값을 읽지만, 저장은 provider(OpenRouter) 객체에 함
-    $(`.${targetUiSuffix}_params input.neo-range-input`).each(function () {
+    $(`#llt-panel .${targetUiSuffix}_params input.neo-range-input`).each(function () {
         // ID에서 파라미터 이름 추출
-        const paramName = $(this).attr('id').replace(`_${targetUiSuffix}`, '');
+        const paramName = $(this).attr('id').replace(/^llt_param_/, '').replace(/_slider$/, '').replace(`_${targetUiSuffix}`, '');
         
         // 값 읽기 및 저장
         params[paramName] = parseFloat($(this).val());
@@ -749,7 +632,7 @@ function updateModelList() {
         modelSelect.append(`<option value="${model}">${model}</option>`);
     }
     // 맨 아래에 custom 옵션 추가
-    modelSelect.append(`<option value="custom">⚙️ 커스텀 모델 입력</option>`);
+    modelSelect.append(`<option value="custom">커스텀 모델 입력</option>`);
 
     // 해당 공급자의 마지막 사용 모델을 선택
     const lastUsedModel = extensionSettings.provider_model_history[provider] || providerModels[0];
@@ -781,7 +664,7 @@ function updateInputModelList() {
     for (const m of providerModels) {
         modelSelect.append(`<option value="${m}">${m}</option>`);
     }
-    modelSelect.append(`<option value="custom">⚙️ 커스텀 모델 입력</option>`);
+    modelSelect.append(`<option value="custom">커스텀 모델 입력</option>`);
 
     if (!ov.provider_model_history) ov.provider_model_history = {};
     const lastUsed = ov.provider_model_history[provider] || providerModels[0] || '';
@@ -897,7 +780,6 @@ function substituteCustomPlaceholders(prompt, isInputTranslation = false) {
 
     return prompt.replace(/\{\{llmContext\}\}/g, messages);
 }
-
 
 // API 호출 로직 (수정됨 - API 키 검증 추가)
 // [신규] 재시도가 무의미한 오류(설정/인증 문제)를 표시하기 위한 헬퍼
@@ -1561,30 +1443,8 @@ async function translate(text, options = {}) {
         // 커스텀 플레이스홀더 치환 ({{llmContext}} 등)
         finalPrompt = substituteCustomPlaceholders(finalPrompt, isInputTranslation);
 
-        // 규칙 프롬프트 로드 (채팅별 메타데이터)
-        let rulePrompt = '';
-        // 규칙 프롬프트 로드 (캐릭터별 설정)
-        let charRulePrompt = '';
-        if (!isInputTranslation) {
-            const context = getContext();
-            if (context && context.chatMetadata) {
-                rulePrompt = context.chatMetadata[RULE_PROMPT_KEY] || '';
-            }
-            charRulePrompt = getCharacterRulePrompt();
-        }
-
-        let fullPrompt = finalPrompt;
-        
-        // 규칙 프롬프트 추가
-        if (rulePrompt && rulePrompt.trim()) {
-            fullPrompt = `[Additional Rules]:\n${rulePrompt}\n\n${fullPrompt}`;
-        }
-
-        // 캐릭터별 규칙 프롬프트 추가 (채팅별 규칙보다 앞에 배치)
-        if (charRulePrompt && charRulePrompt.trim()) {
-            fullPrompt = `[Character Rules]:\n${charRulePrompt}\n\n${fullPrompt}`;
-        }
-        
+        const guidance = instructions(extensionSettings, getContext(), maskedText, isInputTranslation);
+        let fullPrompt = guidance ? guidance + '\n\n' + finalPrompt : finalPrompt;
         // 추가 지침(가이던스) 추가
         if (additionalGuidance && additionalGuidance.trim()) {
             fullPrompt += `\n\n[Additional Guidance]:\n${additionalGuidance}`;
@@ -1675,7 +1535,7 @@ async function retranslateMessage(messageId, promptType, forceRetranslate = fals
 
     if (!message) return;
 
-    if (typeof message.extra !== 'object') {
+    if (!message.extra || typeof message.extra !== 'object') {
         message.extra = {};
     }
 
@@ -1721,7 +1581,9 @@ async function retranslateMessage(messageId, promptType, forceRetranslate = fals
 
     try {
         const originalText = substituteParams(message.mes, context.name1, message.name);
-        const existingTranslation = await getTranslationFromDB(originalText);
+        const variant = variantFor(extensionSettings, context, originalText);
+        const existingTranslation = await getTranslationFromDB(messageKey(originalText, message));
+        if (controller.signal.aborted) throw makeCancelledError();
 
         let textToRetranslate, prompt;
 
@@ -1775,9 +1637,10 @@ async function retranslateMessage(messageId, promptType, forceRetranslate = fals
         if (controller.signal.aborted) throw makeCancelledError();
 
         // 결과 저장 및 UI 업데이트
-        await deleteTranslationByOriginalText(originalText);
-        await addTranslationToDB(originalText, retranslation);
-        message.extra.display_text = processTranslationText(originalText, retranslation);
+        await addTranslationToDB(cacheKey(originalText, variant), retranslation);
+        if (controller.signal.aborted) throw makeCancelledError();
+        message.extra.lltVariant = variant;
+        message.extra.display_text = retranslation;
         // 현재 원문을 저장 (메시지 수정 시 이전 원문의 번역을 삭제하기 위해)
         message.extra.original_text_for_translation = originalText;
 
@@ -1840,7 +1703,7 @@ async function translateMessage(messageId, forceTranslate = false, source = 'man
         return;
     }
 
-    if (typeof message.extra !== 'object') {
+    if (!message.extra || typeof message.extra !== 'object') {
         message.extra = {};
     }
 
@@ -1864,59 +1727,21 @@ async function translateMessage(messageId, forceTranslate = false, source = 'man
         // [추가할 코드] 원문이 없거나 공백뿐이면 즉시 종료 (무한 루프 방지)
         if (!originalText || !originalText.trim()) return;
 
-        // 번역 시작 알림 (조건부)
-        // 1. 모든 수동 번역시 표시
-        // 2. 자동 번역시: DB에 번역문이 없는 새로운 메시지만 표시 (스와이프 기존 번역 제외)
-        let showStartToast = false;
-        if (source === 'manual' ||
-            source === 'handleTranslateButtonClick' ||
-            source === 'handleTranslateButtonClick_retranslate') {
-            showStartToast = true;
-        } else if (source === 'auto' && !message.extra.display_text) {
-            // 자동 번역시: DB에서 번역문을 가져올 수 있는지 먼저 확인
-            const existingTranslation = await getTranslationFromDB(originalText);
-
-            // DB에 번역문이 없는 경우만 토스트 표시 (새로운 메시지)
-            if (!existingTranslation) {
-                showStartToast = true;
-            }
-        }
-
-        if (showStartToast) {
-            toastr.info(`번역을 시작합니다 #${messageId}`);
-        }
-
-        // 강제 번역이거나 번역문이 없는 경우, 또는 자동 번역시 원문이 바뀐 경우
-        let shouldTranslate = forceTranslate || !message.extra.display_text;
-
-        // 자동 번역시 원문이 바뀌었는지 확인
-        if (!shouldTranslate && source === 'auto' && message.extra.display_text) {
-            // DB에서 현재 원문에 대한 번역이 있는지 확인
-            const cachedForCurrentText = await getTranslationFromDB(originalText);
-            if (!cachedForCurrentText) {
-                shouldTranslate = true;
-            }
-        }
-
-        if (shouldTranslate) {
-            // 캐시된 번역 확인
-            const cachedTranslation = await getTranslationFromDB(originalText);
-
-            if (cachedTranslation) {
-                message.extra.display_text = processTranslationText(originalText, cachedTranslation);
-                // 현재 원문을 저장 (메시지 수정 시 이전 원문의 번역을 삭제하기 위해)
-                message.extra.original_text_for_translation = originalText;
-                if (source !== 'auto') {
-                    toastr.info('IndexedDB에서 번역문을 가져왔습니다.');
-                }
-            } else {
-                // 새로 번역
-                const translation = await translate(originalText, { signal: controller.signal });
+        const variant = variantFor(extensionSettings, context, originalText);
+        const key = cacheKey(originalText, variant);
+        const cached = await getTranslationFromDB(key);
+        if (controller.signal.aborted) throw makeCancelledError();
+        if (forceTranslate || !message.extra.display_text || (source === 'auto' && !cached)) {
+            let result = cached;
+            if (!result) {
+                toastr.info(`번역을 시작합니다 #${messageId}`);
+                result = await translate(originalText, { signal: controller.signal });
                 if (controller.signal.aborted) throw makeCancelledError();
-                await addTranslationToDB(originalText, translation);
-                message.extra.display_text = processTranslationText(originalText, translation);
+                await addTranslationToDB(key, result);
             }
-
+            if (controller.signal.aborted) throw makeCancelledError();
+            message.extra.lltVariant = variant;
+            message.extra.display_text = result;
             // 현재 원문을 저장 (메시지 수정 시 이전 원문의 번역을 삭제하기 위해)
             message.extra.original_text_for_translation = originalText;
 
@@ -1966,6 +1791,30 @@ async function translateMessage(messageId, forceTranslate = false, source = 'man
     } finally {
         translationInProgress[messageId] = false;
         endTranslationJob(messageId, controller);
+    }
+}
+
+// Restore the plain cached translation for messages saved by older dual-view versions.
+// Leave the message untouched if there is no exact cached copy on this device.
+async function restoreSingleView() {
+    const context = getContext();
+    const legacy = /class=["'](?:llm-translator-details |translated_text mode-unfolded)/;
+    for (const [id, message] of (context.chat || []).entries()) {
+        const extra = message.extra;
+        if (!extra?.original_text_for_translation) continue;
+        const field = extra.original_translation_backup ? 'original_translation_backup' : 'display_text';
+        const previous = extra[field];
+        if (!legacy.test(previous)) continue;
+        try {
+            const plain = await getTranslationFromDB(extra.original_text_for_translation);
+            if (getContext().chat?.[id] !== message) return;
+            if (!plain || previous !== extra[field]) continue;
+            extra[field] = plain;
+            if (field === 'display_text') updateMessageBlock(id, message);
+        } catch (error) {
+            logDebug('Previous translation unavailable', error);
+            break;
+        }
     }
 }
 
@@ -2311,7 +2160,7 @@ async function onTranslateInputMessageClick() {
 // 모든 번역문 삭제
 async function onTranslationsClearClick() {
     const confirm = await callGenericPopup(
-        '번역된 내용을 모두 삭제하시겠습니까?',
+        '이 채팅에 표시된 번역을 모두 숨길까? 저장된 번역은 유지돼.',
         POPUP_TYPE.CONFIRM
     );
 
@@ -2325,12 +2174,13 @@ async function onTranslationsClearClick() {
     for (const mes of chat) {
         if (mes.extra) {
             delete mes.extra.display_text;
+            delete mes.extra.original_translation_backup;
         }
     }
 
     await context.saveChat();
     await reloadCurrentChat();
-    toastr.success('번역된 내용이 삭제되었습니다.');
+    toastr.success('이 채팅을 원문으로 전환했어.');
 }
 
 // 메세지 블록에 번역 버튼 생성
@@ -2461,7 +2311,7 @@ async function editTranslation(messageId) {
     const originalMessageText = substituteParams(message.mes, context.name1, message.name);
     let originalDbTranslation;
     try {
-        originalDbTranslation = await getTranslationFromDB(originalMessageText);
+        originalDbTranslation = await getTranslationFromDB(messageKey(originalMessageText, message));
         if (originalDbTranslation === null) {
             toastr.error('오류: 화면에는 번역문이 있으나 DB에서 원본을 찾을 수 없습니다.');
             return;
@@ -2509,13 +2359,16 @@ async function editTranslation(messageId) {
     // 저장 버튼
     saveButton.on('click', async function () {
         const newText = editTextarea.val();
-        const originalTextForDbKey = substituteParams(message.mes, context.name1, message.name);
+        if (getContext().chat?.[messageId] !== message) return;
+        const originalTextForDbKey = messageKey(substituteParams(message.mes, context.name1, message.name), message);
 
         // 삭제 로직
         if (newText.trim() === "") {
             try {
                 await deleteTranslationByOriginalText(originalTextForDbKey);
-                delete message.extra.display_text; // 명시적 삭제
+                delete message.extra.display_text;
+                delete message.extra.original_translation_backup;
+                delete message.extra.lltVariant;
                 await updateMessageBlock(messageId, message);
                 await context.saveChat();
                 toastr.success('번역문이 삭제되었습니다.');
@@ -2528,11 +2381,11 @@ async function editTranslation(messageId) {
         else if (newText !== originalDbTranslation) {
             try {
                 // DB 업데이트
-                await updateTranslationByOriginalText(originalTextForDbKey, newText);
+                await addTranslationToDB(originalTextForDbKey, newText);
 
                 // 화면 표시 업데이트
-                const processedNewText = processTranslationText(originalTextForDbKey, newText);
-                message.extra.display_text = processedNewText;
+                message.extra.display_text = newText;
+                delete message.extra.original_translation_backup;
 
                 await updateMessageBlock(messageId, message);
                 await context.saveChat();
@@ -2577,6 +2430,7 @@ function updateInputTranslateButton() {
         if ($('#llm_translate_input_button').length === 0) {
             // sendform.html 로드
             $.get(`${extensionFolderPath}/sendform.html`, function (data) {
+                if (!extensionSettings.show_input_translate_button || $('#llm_translate_input_button').length) return;
                 $('#rightSendForm').append(data);
                 $('#llm_translate_input_button').off('click').on('click', onTranslateInputMessageClick);
             });
@@ -2586,28 +2440,32 @@ function updateInputTranslateButton() {
     }
 }
 
-
-
 // jQuery 초기화 블록
 jQuery(async () => {
     try {
         // 필요한 HTML과 CSS 로드
         const timestamp = Date.now();
-        const html = await $.get(`${extensionFolderPath}/index.html?v=${timestamp}`);
-        const buttonHtml = await $.get(`${extensionFolderPath}/buttons.html?v=${timestamp}`);
+        const [html, buttonHtml] = await Promise.all([
+            $.get(`${extensionFolderPath}/index.html?v=${timestamp}`),
+            $.get(`${extensionFolderPath}/buttons.html?v=${timestamp}`),
+        ]);
 
-        $('#translate_wand_container').append(buttonHtml);
-        $('#translation_container').append(html);
-
-        const cssLink = $('<link>', {
-            rel: 'stylesheet',
-            type: 'text/css',
-            href: `${extensionFolderPath}/style.css?v=${timestamp}`
+        if ($('#llt-panel').length) return;
+        if ($('#llm_auto_mode').length || $('#llm_translate_chat').length) {
+            toastr.warning('기존 LLM Translator를 끄고 새로고침해 줘.');
+            return;
+        }
+        const wand = $('#translate_wand_container').first();
+        (wand.length ? wand : $('#extensionsMenu')).append(buttonHtml);
+        const container = $('#translation_container').first();
+        (container.length ? container : $('#extensions_settings')).append(html);
+        $('<link>', { rel: 'stylesheet', href: `${extensionFolderPath}/style.css?v=${timestamp}` }).appendTo('head');
+        refreshPreferences = mountPreferences(document.querySelector('#llt-panel'), extensionSettings,
+            getContext, saveSettingsDebounced, saveMetadataDebounced, callGenericPopup, POPUP_TYPE);
+        $('#llt-panel .parameterbox').each(function () {
+            const label = $(this).find('small').text();
+            $(this).find('input').attr('aria-label', label);
         });
-        $('head').append(cssLink);
-
-        // html 완전 로드 후 설정 불러오기
-        await new Promise(resolve => setTimeout(resolve, 100));
 
         // 프롬프트 매니저 초기화
         promptManager = new PromptManager();
@@ -2739,7 +2597,7 @@ function translateIncomingMessage(messageId) {
         return;
     }
 
-    if (typeof message.extra !== 'object') {
+    if (!message.extra || typeof message.extra !== 'object') {
         message.extra = {};
     }
 
@@ -2757,7 +2615,7 @@ function translateOutgoingMessage(messageId) {
         return;
     }
 
-    if (typeof message.extra !== 'object') {
+    if (!message.extra || typeof message.extra !== 'object') {
         message.extra = {};
     }
 
@@ -2789,7 +2647,7 @@ async function handleMessageEdit(messageId) {
         if (previousOriginalText && previousOriginalText !== currentOriginalText) {
             // 실제로 원문이 변경된 경우에만 이전 원문의 번역 삭제
             try {
-                await deleteTranslationByOriginalText(previousOriginalText);
+                await deleteTranslationByOriginalText(messageKey(previousOriginalText, message));
                 logDebug(`Message ${messageId} was actually edited. Deleted translation for previous original text: "${previousOriginalText.substring(0, 50)}..."`);
             } catch (error) {
                 // DB에 해당 번역이 없을 수도 있음
@@ -2846,11 +2704,8 @@ async function handleMessageEdit(messageId) {
 // 이벤트 핸들러 등록 함수
 function initializeEventHandlers() {
 
-
-
-
     // 새로운 클릭 리스너 추가 (SillyTavern 방식 적용)
-    $(document).off('click', '.prompt-editor-button').on('click', '.prompt-editor-button', async function () {
+    $(document).off('click', '#llt-panel .prompt-editor-button').on('click', '#llt-panel .prompt-editor-button', async function () {
         // 1. data-for 속성에서 원본 textarea ID 가져오기
         const originalTextareaId = $(this).data('for'); // 'llm_prompt_chat', 'llm_prompt_input' 등
         const originalTextarea = $(`#${originalTextareaId}`); // jQuery 객체
@@ -2913,7 +2768,7 @@ function initializeEventHandlers() {
         // 4. SillyTavern의 callGenericPopup 호출!
         try {
             // POPUP_TYPE.TEXT 는 SillyTavern 전역 스코프에 정의되어 있어야 함
-            if (typeof callGenericPopup === 'function' && typeof POPUP_TYPE !== 'undefined' && POPUP_TYPE.TEXT) {
+            if (typeof callGenericPopup === 'function' && POPUP_TYPE.TEXT != null) {
                 // 제목 가져오기 (선택 사항, 버튼의 title 속성 등 활용)
                 const popupTitle = $(this).attr('title') || '프롬프트 편집'; // 버튼의 title 사용
                 await callGenericPopup(wrapper, POPUP_TYPE.TEXT, popupTitle, { wide: true, large: true });
@@ -2927,37 +2782,6 @@ function initializeEventHandlers() {
             console.error('[LLM Translator] Error calling callGenericPopup:', error);
             toastr.error('팝업을 여는 중 오류가 발생했습니다.');
         }
-    });
-
-
-    // 번역 표시 모드 변경 이벤트 핸들러 추가
-    $('#translation_display_mode').off('change').on('change', function () {
-        const selectedMode = $(this).val(); // 선택된 값 가져오기
-        extensionSettings.translation_display_mode = selectedMode; // 설정 객체 업데이트
-        saveSettingsDebounced(); // 변경 사항 저장
-        // console.log(`[LLM Translator] Saved translation_display_mode: ${selectedMode}`); // 디버깅용 로그 (선택 사항)
-    });
-
-    // DB 삭제 버튼에 이벤트 리스너 추가
-    const deleteButton = document.getElementById("llm_translation_delete");
-    deleteButton.addEventListener("click", deleteDB);
-
-    // 다운로드 버튼에 이벤트 리스너 추가
-    const downloadButton = document.getElementById("llm_translation_download");
-    downloadButton.addEventListener("click", downloadDB);
-
-    // 복원 버튼에 이벤트 리스너 추가
-    const restoreButton = document.getElementById("llm_translation_restore");
-    restoreButton.addEventListener("change", function (event) {
-        const file = event.target.files[0];
-        if (file) {
-            restoreDB(file);
-        }
-    });
-
-    // db tool setup 버튼
-    $('#llm_translator_db_tool_setup_button').off('click').on('click', async function () {
-        await prepareQrAndCharacterForDbManagement();
     });
 
     // 핵심 버튼 이벤트 핸들러 (공식 스크립트 스타일)
@@ -3027,7 +2851,7 @@ function initializeEventHandlers() {
     // 프롬프트 관리는 이제 PromptManager 클래스에서 처리됩니다
 
     // 파라미터 슬라이더 동기화
-    $('.parameter-settings input').on('input change', function () {
+    $('#llt-panel .parameter-settings input').on('input change', function () {
         const provider = getActiveParamProvider();
 
         if ($(this).hasClass('neo-range-slider')) {
@@ -3049,11 +2873,6 @@ function initializeEventHandlers() {
 	// [변경] 자동 번역 모드 드롭다운 변경 이벤트
     $('#llm_auto_mode').off('change').on('change', function () {
         extensionSettings.auto_mode = $(this).val();
-        saveSettingsDebounced();
-    });
-
-    $('#force_sequential_matching').on('change', function () {
-        extensionSettings.force_sequential_matching = $(this).is(':checked');
         saveSettingsDebounced();
     });
 
@@ -3129,6 +2948,7 @@ function initializeEventHandlers() {
 
     // 기존 메시지에 아이콘 추가
     addButtonsToExistingMessages();
+    restoreSingleView();
 
     // 설정에 따라 버튼 가시성 업데이트
     updateButtonVisibility();
@@ -3164,11 +2984,14 @@ function initializeEventHandlers() {
 
     // 채팅 변경 시 아이콘 추가 및 규칙 프롬프트 로딩을 위해 이벤트 핸들러 등록
     eventSource.on(event_types.CHAT_CHANGED, function () {
+        isChatTranslationInProgress = false;
+        for (const job of activeTranslationJobs.values()) job.controller.abort();
+        inputTranslationController?.abort();
+        refreshPreferences();
+        restoreSingleView();
         setTimeout(() => {
             addButtonsToExistingMessages();
-            updateButtonVisibility(); // 설정에 따라 버튼 가시성 업데이트
-            loadRulePrompt(); // 채팅이 바뀔 때마다 해당 채팅의 규칙 프롬프트 로드
-            loadCharacterRulePrompt(); // 캐릭터가 바뀔 때마다 해당 캐릭터의 규칙 프롬프트 로드
+            updateButtonVisibility();
         }, 100);
     });
 
@@ -3211,15 +3034,8 @@ function initializeEventHandlers() {
         const passwordInput = $('#llm_reverse_proxy_password');
         const type = passwordInput.attr('type') === 'password' ? 'text' : 'password';
         passwordInput.attr('type', type);
-        $(this).toggleClass('fa-eye-slash fa-eye');
+        $(this).toggleClass('fa-eye-slash fa-eye').attr('title', type === 'text' ? '비밀번호 숨기기' : '비밀번호 보기');
     });
-
-    // 규칙 프롬프트 이벤트 핸들러
-    $('#llm_rule_prompt').on('input change', saveRulePrompt);
-
-    // 캐릭터별 규칙 프롬프트 이벤트 핸들러
-    $('#llm_char_rule_prompt').on('input change', saveCharacterRulePrompt);
-
 
     // 사용자 정의 정규식 입력 이벤트 핸들러
     $('#llm_user_regexes').off('input change').on('input change', function () {
@@ -3229,132 +3045,7 @@ function initializeEventHandlers() {
         saveSettingsDebounced();
     });
 	
-	//접기 금지 정규식 입력 이벤트 핸들러
-    $('#llm_user_no_fold_regexes').off('input change').on('input change', function () {
-        const text = $(this).val();
-        extensionSettings.user_no_fold_regexes = text.split('\n').filter(line => line.trim() !== '');
-        saveSettingsDebounced();
-    });
-	
-    // 캐릭터별 규칙 프롬프트 편집 버튼 클릭 리스너 추가
-    $(document).off('click', '.char-rule-prompt-editor-button').on('click', '.char-rule-prompt-editor-button', async function () {
-        const charRuleTextarea = $('#llm_char_rule_prompt');
-
-        if (!charRuleTextarea.length) {
-            console.error('[LLM Translator] Could not find character rule prompt textarea');
-            toastr.error('캐릭터별 규칙 프롬프트 텍스트 영역을 찾을 수 없습니다.');
-            return;
-        }
-
-        if (!getCharacterRuleKey()) {
-            toastr.warning('캐릭터를 먼저 선택해주세요.');
-            return;
-        }
-
-        const wrapper = document.createElement('div');
-        wrapper.classList.add('height100p', 'wide100p', 'flex-container', 'flexFlowColumn');
-
-        const popupTextarea = document.createElement('textarea');
-        popupTextarea.value = charRuleTextarea.val(); // 현재 캐릭터별 규칙 내용 복사
-        popupTextarea.classList.add('height100p', 'wide100p');
-
-        // 팝업 textarea 변경 시 원본 textarea 및 설정 실시간 업데이트
-        popupTextarea.addEventListener('input', function () {
-            charRuleTextarea.val(popupTextarea.value);
-            saveCharacterRulePrompt();
-        });
-
-        wrapper.appendChild(popupTextarea);
-
-        try {
-            if (typeof callGenericPopup === 'function' && typeof POPUP_TYPE !== 'undefined' && POPUP_TYPE.TEXT) {
-                const popupTitle = '규칙 프롬프트 편집 (캐릭터별)';
-                await callGenericPopup(wrapper, POPUP_TYPE.TEXT, popupTitle, { wide: true, large: true });
-                $(this).focus();
-            } else {
-                console.error('[LLM Translator] callGenericPopup or POPUP_TYPE.TEXT is not available.');
-                toastr.error('SillyTavern의 팝업 기능을 사용할 수 없습니다.');
-            }
-        } catch (error) {
-            console.error('[LLM Translator] Error calling callGenericPopup:', error);
-            toastr.error('팝업을 여는 중 오류가 발생했습니다.');
-        }
-    });
-
-    // 규칙 프롬프트 편집 버튼 클릭 리스너 추가
-    $(document).off('click', '.rule-prompt-editor-button').on('click', '.rule-prompt-editor-button', async function () {
-        // 규칙 프롬프트 textarea 가져오기
-        const rulePromptTextarea = $('#llm_rule_prompt');
-
-        // textarea를 찾았는지 확인
-        if (!rulePromptTextarea.length) {
-            console.error('[LLM Translator] Could not find rule prompt textarea');
-            toastr.error('규칙 프롬프트 텍스트 영역을 찾을 수 없습니다.');
-            return;
-        }
-
-        // 팝업에 표시할 요소들 생성
-        const wrapper = document.createElement('div');
-        wrapper.classList.add('height100p', 'wide100p', 'flex-container', 'flexFlowColumn');
-
-        const popupTextarea = document.createElement('textarea');
-        popupTextarea.value = rulePromptTextarea.val(); // 현재 규칙 프롬프트 내용 복사
-        popupTextarea.classList.add('height100p', 'wide100p');
-
-        // 팝업 textarea 변경 시 원본 textarea 및 메타데이터 실시간 업데이트
-        popupTextarea.addEventListener('input', function () {
-            // 원본 textarea 값 변경
-            rulePromptTextarea.val(popupTextarea.value).trigger('input');
-
-            // 규칙 프롬프트를 채팅 메타데이터에 저장
-            const context = getContext();
-            if (context) {
-                if (!context.chatMetadata) {
-                    context.chatMetadata = {};
-                }
-                context.chatMetadata[RULE_PROMPT_KEY] = popupTextarea.value;
-                saveMetadataDebounced();
-            }
-        });
-
-        wrapper.appendChild(popupTextarea);
-
-        // SillyTavern의 callGenericPopup 호출
-        try {
-            if (typeof callGenericPopup === 'function' && typeof POPUP_TYPE !== 'undefined' && POPUP_TYPE.TEXT) {
-                const popupTitle = '규칙 프롬프트 편집';
-                await callGenericPopup(wrapper, POPUP_TYPE.TEXT, popupTitle, { wide: true, large: true });
-                $(this).focus();
-            } else {
-                console.error('[LLM Translator] callGenericPopup or POPUP_TYPE.TEXT is not available.');
-                toastr.error('SillyTavern의 팝업 기능을 사용할 수 없습니다.');
-            }
-        } catch (error) {
-            console.error('[LLM Translator] Error calling callGenericPopup:', error);
-            toastr.error('팝업을 여는 중 오류가 발생했습니다.');
-        }
-    });
-
-
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 // IndexedDB 연결 함수
 function openDB() {
@@ -3380,222 +3071,32 @@ function openDB() {
     })
 }
 
-// 데이터 추가 함수 수정
+// Keep legacy string keys readable. IndexedDB also accepts compound keys.
+function cacheKey(text, variant) {
+    return variant ? [variant, text] : text;
+}
+
+function messageKey(text, message) {
+    const variant = message.extra?.lltVariant ?? (message.extra?.display_text ? '' : variantFor(extensionSettings, getContext(), text));
+    return cacheKey(text, variant);
+}
+
 async function addTranslationToDB(originalText, translation) {
     const db = await openDB();
     const provider = extensionSettings.llm_provider;
     const model = extensionSettings.llm_model;
-
-    // UTC 시간을 ISO 문자열로 가져오기
-    const utcDate = new Date();
-
-    // 한국 시간으로 변환 (UTC+9)
-    const koreanDate = new Date(utcDate.getTime() + (9 * 60 * 60 * 1000)); // UTC+9 시간
-
-    // ISO 문자열로 저장
-    const date = koreanDate.toISOString();
-
-    return new Promise((resolve, reject) => {
-        const transaction = db.transaction(STORE_NAME, 'readwrite');
-        const store = transaction.objectStore(STORE_NAME);
-
-        const request = store.add({ originalText: originalText, translation: translation, provider: provider, model: model, date: date });
-
-        request.onsuccess = (event) => {
-            resolve("add success");
-        };
-        request.onerror = (event) => {
-            reject(new Error("add error"));
-        };
-        transaction.oncomplete = function () {
-            db.close();
-        };
-
-    });
-}
-
-// 모든 데이터 가져오기
-async function getAllTranslationsFromDB() {
-    const db = await openDB();
-    return new Promise((resolve, reject) => {
-        const transaction = db.transaction(STORE_NAME, 'readonly');
-        const store = transaction.objectStore(STORE_NAME);
-        const request = store.getAll();
-
-        request.onsuccess = (event) => {
-            resolve(event.target.result);
-        };
-        request.onerror = (event) => {
-            reject(new Error("get all error"));
-        };
-
-        transaction.oncomplete = function () {
-            db.close();
-        };
-    })
-}
-
-// 다운로드
-async function downloadDB() {
-    const data = await getAllTranslationsFromDB();
-    if (data && data.length > 0) {
-        const jsonData = JSON.stringify(data);
-        const blob = new Blob([jsonData], { type: 'application/json' });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-
-        // 브라우저 이름 가져오기
-        const browserName = getBrowserName();
-
-        // 현재 날짜와 시간을 DD_HH 형식으로 파일명에 추가
-        const now = new Date();
-        const formattedDate = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}_${String(now.getHours()).padStart(2, '0')}${String(now.getMinutes()).padStart(2, '0')}${String(now.getSeconds()).padStart(2, '0')}`;
-
-        a.download = `${browserName}_SillyLLMtranslations_${formattedDate}.json`;
-
-        a.click();
-        URL.revokeObjectURL(url);
-    } else {
-        toastr.error('저장된 데이터가 없습니다.');
+    try {
+        await new Promise((resolve, reject) => {
+            const tx = db.transaction(STORE_NAME, 'readwrite');
+            const store = tx.objectStore(STORE_NAME);
+            const request = store.index('originalText').get(originalText);
+            request.onsuccess = () => store.put({ ...request.result, originalText, translation, provider, model, date: new Date().toISOString() });
+            tx.oncomplete = () => resolve();
+            tx.onabort = () => reject(tx.error || new Error('Translation save failed'));
+        });
+    } finally {
+        db.close();
     }
-}
-
-
-// 브라우저 이름 가져오는 함수
-function getBrowserName() {
-    const userAgent = navigator.userAgent;
-    let browserName = 'Unknown';
-
-    if (userAgent.indexOf('Chrome') > -1) {
-        browserName = 'Chrome';
-    } else if (userAgent.indexOf('Firefox') > -1) {
-        browserName = 'Firefox';
-    } else if (userAgent.indexOf('Safari') > -1) {
-        browserName = 'Safari';
-    } else if (userAgent.indexOf('Edge') > -1) {
-        browserName = 'Edge';
-    } else if (userAgent.indexOf('Opera') > -1 || userAgent.indexOf('OPR') > -1) {
-        browserName = 'Opera';
-    }
-
-    return browserName;
-}
-
-//DB 복원
-async function restoreDB(file) {
-    const db = await openDB();
-    const reader = new FileReader();
-    reader.onload = async function (event) {
-        try {
-            const backupData = JSON.parse(event.target.result);
-            return new Promise(async (resolve, reject) => {
-                const transaction = db.transaction(STORE_NAME, 'readwrite');
-                const store = transaction.objectStore(STORE_NAME);
-
-                for (const item of backupData) {
-                    const index = store.index('originalText');
-                    const request = index.get(item.originalText);
-
-                    await new Promise((resolveGet) => {
-                        request.onsuccess = async (event) => {
-                            const record = event.target.result;
-                            if (record) {
-                                // 기존에 데이터가 있으면 갱신
-                                await new Promise((resolvePut) => {
-                                    const updateRequest = store.put({ ...record, translation: item.translation, provider: item.provider, model: item.model, date: item.date });
-                                    updateRequest.onsuccess = () => {
-                                        resolvePut();
-                                    }
-                                    updateRequest.onerror = (e) => {
-                                        reject(new Error("restore put error"));
-                                        resolvePut();
-                                    }
-                                })
-                            } else {
-                                // 없으면 추가
-                                await new Promise((resolveAdd) => {
-                                    const addRequest = store.add(item);
-                                    addRequest.onsuccess = () => {
-                                        resolveAdd();
-                                    }
-                                    addRequest.onerror = (e) => {
-                                        reject(new Error("restore add error"));
-                                        resolveAdd();
-                                    }
-                                })
-                            }
-                            resolveGet();
-                        }
-                        request.onerror = (e) => {
-                            reject(new Error("restore get error"));
-                            resolveGet();
-                        }
-                    })
-                }
-
-                transaction.oncomplete = function () {
-                    db.close();
-                    toastr.success('데이터를 복원했습니다.');
-                    resolve();
-                }
-
-                transaction.onerror = function (event) {
-                    db.close();
-                    reject(new Error("restore transaction error"));
-                }
-            });
-        } catch (e) {
-            toastr.error("올바르지 않은 파일형식입니다.");
-        }
-    }
-    reader.readAsText(file);
-}
-
-
-// 데이터 업데이트 함수 수정
-async function updateTranslationByOriginalText(originalText, newTranslation) {
-    const db = await openDB();
-    const provider = extensionSettings.llm_provider;
-    const model = extensionSettings.llm_model;
-
-    // UTC 시간을 ISO 문자열로 가져오기
-    const utcDate = new Date();
-
-    // 한국 시간으로 변환 (UTC+9)
-    const koreanDate = new Date(utcDate.getTime() + (9 * 60 * 60 * 1000)); // UTC+9 시간
-
-    // ISO 문자열로 저장
-    const date = koreanDate.toISOString();
-
-    return new Promise((resolve, reject) => {
-        const transaction = db.transaction(STORE_NAME, 'readwrite');
-        const store = transaction.objectStore(STORE_NAME);
-        const index = store.index('originalText');
-        const request = index.get(originalText);
-
-        request.onsuccess = async (event) => {
-            const record = event.target.result;
-
-            if (record) {
-                const updateRequest = store.put({ ...record, translation: newTranslation, provider: provider, model: model, date: date });
-                updateRequest.onsuccess = () => {
-                    resolve();
-                };
-                updateRequest.onerror = (e) => {
-                    reject(new Error('put error'));
-                };
-            } else {
-                reject(new Error('no matching data'));
-            }
-        };
-        request.onerror = (e) => {
-            reject(new Error('get error'));
-        };
-        transaction.oncomplete = function () {
-            db.close();
-        };
-    });
 }
 
 // IndexedDB에서 번역 데이터 가져오는 함수
@@ -3619,32 +3120,6 @@ async function getTranslationFromDB(originalText) {
         };
     });
 }
-
-
-// IndexedDB 삭제 함수
-async function deleteDB() {
-    const confirm = await callGenericPopup(
-        '모든 번역 데이터를 삭제하시겠습니까?',
-        POPUP_TYPE.CONFIRM
-    );
-
-    if (!confirm) {
-        return;
-    }
-
-    return new Promise((resolve, reject) => {
-        const request = indexedDB.deleteDatabase(DB_NAME);
-        request.onsuccess = () => {
-            toastr.success('모든 번역 데이터가 삭제되었습니다.');
-            resolve();
-        };
-        request.onerror = (event) => {
-            toastr.error('데이터 삭제에 실패했습니다.');
-            reject(new Error("db delete error"));
-        };
-    });
-}
-
 
 // IndexedDB 데이터 삭제 함수 (originalText 기반)
 async function deleteTranslationByOriginalText(originalText) {
@@ -3680,340 +3155,10 @@ async function deleteTranslationByOriginalText(originalText) {
 
 //----------v3
 
-
 // --- 로깅 헬퍼 ---
 function logDebug(...args) {
     if (DEBUG_MODE) {
         console.log(`[${extensionName} Debug]`, ...args);
-    }
-}
-
-
-// --- 메타데이터 기반 백업/복원/정리 함수 ---
-
-/**
- * 현재 브라우저의 번역 캐시(IndexedDB)를 현재 로드된 채팅의 메타데이터에 백업합니다.
- * @returns {Promise<void>}
- */
-async function backupTranslationsToMetadata() {
-    const DEBUG_PREFIX = `[${extensionName} - Backup]`;
-    if (isChatTranslationInProgress) {
-        toastr.warning('이미 백업 작업이 진행 중입니다.');
-        logDebug('Backup already in progress. Exiting.');
-        return;
-    }
-
-    // 백업용 챗봇 확인 로직 (선택적이지만 권장)
-    // const context = getContext();
-    // if (context.characterId !== 'YOUR_BACKUP_BOT_ID') {
-    //     toastr.error('이 작업은 백업용으로 지정된 캐릭터/채팅에서만 실행해야 합니다.');
-    //     logDebug('Backup attempt on non-backup chat cancelled.');
-    //     return;
-    // }
-
-    try {
-        isChatTranslationInProgress = true;
-        toastr.info('번역 캐시 백업 시작... (데이터 양에 따라 시간이 걸릴 수 있습니다)');
-        logDebug('Starting backup to metadata...');
-
-        const context = getContext(); // 이미 import 되어 있음
-        if (!context || !context.chatMetadata) {
-            throw new Error('컨텍스트 또는 메타데이터를 찾을 수 없습니다.');
-        }
-
-        logDebug('Context and metadata found.');
-
-        // 1. IndexedDB에서 모든 데이터 가져오기
-        const allTranslations = await getAllTranslationsFromDB();
-
-        if (!allTranslations || allTranslations.length === 0) {
-            toastr.info('백업할 번역 데이터가 없습니다.');
-            logDebug('No translation data found in IndexedDB to back up.');
-            return; // 작업 종료
-        }
-        logDebug(`Retrieved ${allTranslations.length} translation items from IndexedDB.`);
-
-        // 2. 데이터 직렬화 (JSON 문자열로 변환)
-        // **대용량 처리:** 필요 시 여기서 pako.js 압축 로직 추가
-        const backupDataString = JSON.stringify(allTranslations);
-        logDebug(`Data stringified. Length: ${backupDataString.length} bytes.`);
-
-        // 3. 메타데이터에 저장
-        if (typeof context.chatMetadata !== 'object' || context.chatMetadata === null) {
-            logDebug('chatMetadata is not an object, initializing.');
-            context.chatMetadata = {};
-        }
-        context.chatMetadata[METADATA_BACKUP_KEY] = backupDataString;
-        logDebug(`Stored backup string in chatMetadata under key: ${METADATA_BACKUP_KEY}`);
-
-        // 4. 서버에 메타데이터 저장 요청
-        saveMetadataDebounced();
-        logDebug('saveMetadataDebounced() called to trigger server save.');
-
-        toastr.success(`번역 캐시 백업 완료! (${allTranslations.length}개 항목)`);
-        logDebug('Backup completed successfully.');
-
-    } catch (error) {
-        console.error(`${DEBUG_PREFIX} Error during backup:`, error);
-        toastr.error(`백업 중 오류 발생: ${error.message || '알 수 없는 오류'}`);
-    } finally {
-        isChatTranslationInProgress = false;
-        logDebug('Backup process finished.');
-    }
-}
-
-/**
- * 현재 로드된 채팅의 메타데이터에서 번역 캐시 백업을 복원하여
- * 현재 브라우저의 IndexedDB에 **존재하지 않는 데이터만 추가**합니다.
- * 진행 상황을 **직접 생성한 프로그레스 바로** 표시합니다.
- * @returns {Promise<void>}
- */
-async function restoreTranslationsFromMetadata() {
-    const DEBUG_PREFIX = `[${extensionName} - Restore AddOnly Progress]`;
-    if (isChatTranslationInProgress) {
-        toastr.warning('이미 복원 작업이 진행 중입니다.');
-        logDebug('Restore already in progress. Exiting.');
-        return;
-    }
-
-    // 복원용 챗봇 확인 로직 (선택적)
-
-    // --- 프로그레스 바 UI 요소 참조를 위한 변수 ---
-    let progressContainer = null;
-    let progressBarInner = null;
-    let progressLabel = null;
-    // ---
-
-    try {
-        isChatTranslationInProgress = true;
-        logDebug('Starting restore from metadata (Add-Only mode)...');
-        // Toastr 시작 메시지 제거 (프로그레스 바가 대신함)
-
-        const context = getContext();
-        if (!context || !context.chatMetadata) {
-            throw new Error('컨텍스트 또는 메타데이터를 찾을 수 없습니다.');
-        }
-        logDebug('Context and metadata found.');
-
-        // 1. 메타데이터에서 백업 데이터 가져오기
-        const backupDataString = context.chatMetadata[METADATA_BACKUP_KEY];
-        if (!backupDataString || typeof backupDataString !== 'string') {
-            toastr.warning('현재 채팅에 저장된 번역 백업 데이터가 없습니다.');
-            logDebug(`No backup data found in metadata for key: ${METADATA_BACKUP_KEY}`);
-            return; // 복원할 데이터 없으면 종료
-        }
-        logDebug(`Retrieved backup string from metadata. Length: ${backupDataString.length} bytes.`);
-
-        // 2. 데이터 역직렬화 (JSON 파싱)
-        // **대용량 처리:** 필요 시 여기서 pako.js 압축 해제 로직 추가
-        let backupData;
-        try {
-            backupData = JSON.parse(backupDataString);
-            if (!Array.isArray(backupData)) throw new Error('백업 데이터 형식이 올바르지 않습니다 (배열이 아님).');
-            logDebug(`Backup data parsed successfully. Items: ${backupData.length}`);
-        } catch (parseError) {
-            console.error(`${DEBUG_PREFIX} Error parsing backup data:`, parseError);
-            throw new Error('백업 데이터를 파싱하는 중 오류가 발생했습니다.');
-        }
-
-        const totalItems = backupData.length;
-        if (totalItems === 0) {
-            toastr.info('백업 데이터에 복원할 항목이 없습니다.');
-            logDebug('Backup data array is empty. Nothing to restore.');
-            return; // 복원할 항목 없으면 종료
-        }
-        logDebug(`Starting restore process for ${totalItems} items.`);
-
-        // --- 프로그레스 바 UI 동적 생성 ---
-        logDebug('Creating progress bar UI...');
-        progressContainer = document.createElement('div');
-        progressContainer.id = 'llm-translator-progress-blocker';
-        progressContainer.style.position = 'fixed';
-        progressContainer.style.top = '0';
-        progressContainer.style.left = '0';
-        progressContainer.style.width = '100%';
-        progressContainer.style.height = '100%';
-        progressContainer.style.backgroundColor = 'rgba(0, 0, 0, 0.7)';
-        progressContainer.style.zIndex = '10000';
-        progressContainer.style.display = 'flex';
-        progressContainer.style.justifyContent = 'center';
-        progressContainer.style.alignItems = 'center';
-
-        const progressContent = document.createElement('div');
-        progressContent.style.backgroundColor = '#333';
-        progressContent.style.padding = '20px';
-        progressContent.style.borderRadius = '8px';
-        progressContent.style.color = 'white';
-        progressContent.style.textAlign = 'center';
-        progressContent.style.minWidth = '300px';
-
-        const progressTitle = document.createElement('div');
-        progressTitle.textContent = '번역 캐시 복원 중...';
-        progressTitle.style.marginBottom = '15px';
-        progressTitle.style.fontSize = '1.2em';
-
-        const progressBarOuter = document.createElement('div');
-        progressBarOuter.style.backgroundColor = '#555';
-        progressBarOuter.style.borderRadius = '5px';
-        progressBarOuter.style.overflow = 'hidden';
-        progressBarOuter.style.height = '20px';
-        progressBarOuter.style.marginBottom = '10px';
-        progressBarOuter.style.position = 'relative';
-
-        progressBarInner = document.createElement('div');
-        progressBarInner.style.backgroundColor = '#4CAF50';
-        progressBarInner.style.height = '100%';
-        progressBarInner.style.width = '0%';
-        progressBarInner.style.transition = 'width 0.1s linear';
-
-        progressLabel = document.createElement('div');
-        progressLabel.textContent = `0 / ${totalItems} (0%)`;
-        progressLabel.style.fontSize = '0.9em';
-
-        progressBarOuter.appendChild(progressBarInner);
-        progressContent.appendChild(progressTitle);
-        progressContent.appendChild(progressBarOuter);
-        progressContent.appendChild(progressLabel);
-        progressContainer.appendChild(progressContent);
-        document.body.appendChild(progressContainer);
-        logDebug('Progress bar UI created and appended to body.');
-        // --- 프로그레스 바 UI 생성 끝 ---
-
-
-        // 3. IndexedDB에 데이터 병합 (Add-Only 로직 적용)
-        let addedCount = 0;
-        let skippedCount = 0;
-        let errorCount = 0;
-
-        for (let i = 0; i < totalItems; i++) {
-            const item = backupData[i];
-            const currentProgress = i + 1;
-
-            // --- 프로그레스 바 업데이트 ---
-            const progressPercentage = (currentProgress / totalItems) * 100;
-            progressBarInner.style.width = `${progressPercentage}%`;
-            progressLabel.textContent = `${currentProgress} / ${totalItems} (${Math.round(progressPercentage)}%)`;
-            // ---
-
-            // UI 멈춤 방지 및 진행률 로그 (예: 100개 마다)
-            if (i > 0 && i % 100 === 0) {
-                logDebug(`Restore progress: ${currentProgress}/${totalItems} (${Math.round(progressPercentage)}%)`);
-                await new Promise(resolve => setTimeout(resolve, 0));
-            }
-
-            // 필수 필드 확인
-            if (!item || typeof item.originalText !== 'string' || typeof item.translation !== 'string') {
-                logDebug(`Skipping invalid item at index ${i}:`, item);
-                errorCount++; // 유효하지 않은 항목은 오류로 간주
-                continue;
-            }
-
-            // 데이터 병합 로직 (Add-Only)
-            try {
-                // logDebug(`Checking local DB for item ${i}: "${item.originalText.substring(0,30)}..."`); // 개별 확인 로그 (너무 많을 수 있음)
-                const localTranslationExists = await getTranslationFromDB(item.originalText) !== null;
-
-                if (!localTranslationExists) {
-                    // logDebug(`Item ${i} not found locally. Adding...`); // 개별 추가 로그
-                    await addTranslationToDB(item.originalText, item.translation /*, item.provider, item.model, item.date */);
-                    addedCount++;
-                } else {
-                    // logDebug(`Item ${i} already exists locally. Skipping.`); // 개별 스킵 로그
-                    skippedCount++;
-                }
-            } catch (dbError) {
-                console.error(`${DEBUG_PREFIX} Error processing item at index ${i} (original: ${item.originalText.substring(0, 50)}...):`, dbError);
-                errorCount++;
-            }
-        }
-
-        // 최종 결과 로그 및 알림 (기존과 동일)
-        logDebug(`Restore (Add-Only) completed. Added: ${addedCount}, Skipped (Existing): ${skippedCount}, Errors: ${errorCount}`);
-        if (errorCount > 0) {
-            toastr.warning(`복원 완료. ${addedCount}개 추가, ${skippedCount}개 건너뜀. ${errorCount}개 오류 발생.`);
-        } else {
-            toastr.success(`번역 캐시 복원 완료! (${addedCount}개 추가, ${skippedCount}개 건너뜀)`);
-        }
-
-        // 복원 후 메타데이터 자동 삭제 안 함
-        // 필요 시 /llmClearBackup 커맨드를 사용
-        logDebug('Metadata backup was NOT automatically cleared after restore (as requested).');
-
-        // UI 갱신 필요 시 추가
-
-    } catch (error) {
-        console.error(`${DEBUG_PREFIX} Error during restore:`, error);
-        toastr.error(`복원 중 오류 발생: ${error.message || '알 수 없는 오류'}`);
-    } finally {
-        // --- 프로그레스 바 UI 제거 ---
-        if (progressContainer && document.body.contains(progressContainer)) {
-            logDebug('Removing progress bar UI.');
-            document.body.removeChild(progressContainer);
-        } else {
-            logDebug('Progress bar UI was not found or already removed.');
-        }
-        // ---
-        isChatTranslationInProgress = false;
-        logDebug('Restore process finished.');
-    }
-}
-
-/**
- * 현재 로드된 채팅의 메타데이터에서 번역 캐시 백업을 삭제합니다.
- * @returns {Promise<void>}
- */
-async function clearBackupFromMetadata() {
-    const DEBUG_PREFIX = `[${extensionName} - Cleanup]`;
-    if (isChatTranslationInProgress) {
-        toastr.warning('이미 정리 작업이 진행 중입니다.');
-        logDebug('Cleanup already in progress. Exiting.');
-        return;
-    }
-
-    // 정리용 챗봇 확인 로직 (선택적)
-
-    logDebug('Requesting metadata backup cleanup...');
-    const confirm = await callGenericPopup(
-        '현재 채팅에 저장된 번역 캐시 백업을 삭제하시겠습니까?\n(주의: 복구할 수 없습니다!)',
-        POPUP_TYPE.CONFIRM
-    );
-
-    if (!confirm) {
-        logDebug('Metadata cleanup cancelled by user.');
-        toastr.info('백업 데이터 삭제가 취소되었습니다.');
-        return;
-    }
-    logDebug('User confirmed metadata cleanup.');
-
-    try {
-        isChatTranslationInProgress = true;
-        toastr.info('백업 데이터 삭제 시작...');
-        logDebug('Starting cleanup of metadata backup...');
-
-        const context = getContext();
-        if (!context || !context.chatMetadata) {
-            throw new Error('컨텍스트 또는 메타데이터를 찾을 수 없습니다.');
-        }
-        logDebug('Context and metadata found.');
-
-        if (context.chatMetadata.hasOwnProperty(METADATA_BACKUP_KEY)) {
-            logDebug(`Found backup data under key: ${METADATA_BACKUP_KEY}. Deleting...`);
-            delete context.chatMetadata[METADATA_BACKUP_KEY]; // 메타데이터에서 키 삭제
-            saveMetadataDebounced(); // 변경사항 저장 요청
-            logDebug('saveMetadataDebounced() called to trigger server save.');
-            toastr.success('채팅에 저장된 번역 캐시 백업이 삭제되었습니다.');
-        } else {
-            logDebug(`No backup data found under key: ${METADATA_BACKUP_KEY}. Nothing to delete.`);
-            toastr.info('현재 채팅에 삭제할 번역 캐시 백업이 없습니다.');
-        }
-        logDebug('Cleanup completed successfully.');
-
-    } catch (error) {
-        console.error(`${DEBUG_PREFIX} Error during cleanup:`, error);
-        toastr.error(`백업 데이터 삭제 중 오류 발생: ${error.message || '알 수 없는 오류'}`);
-    } finally {
-        isChatTranslationInProgress = false;
-        logDebug('Cleanup process finished.');
     }
 }
 
@@ -4064,7 +3209,7 @@ async function getTranslationById(messageIdStr) {
 
     // 4. DB에서 해당 번역문 조회
     try {
-        const translation = await getTranslationFromDB(originalText);
+        const translation = await getTranslationFromDB(messageKey(originalText, message));
 
         if (translation) {
             logDebug(`Translation found for message ID ${messageId}`);
@@ -4174,7 +3319,7 @@ async function getTranslationsInRange(startIdStr, endIdStr, includeOriginal = fa
 
         try {
             // DB에서 번역문 조회
-            const translation = await getTranslationFromDB(originalText);
+            const translation = await getTranslationFromDB(messageKey(originalText, message));
 
             if (translation && translation.trim() !== '') {
                 // 번역문이 있는 경우
@@ -4306,12 +3451,14 @@ async function deleteTranslationById(messageIdStr, swipeNumberStr) {
 
     // 4. DB에서 해당 번역 데이터 삭제 시도
     try {
-        await deleteTranslationByOriginalText(originalText); // 기존에 만든 DB 삭제 함수 사용
+        await deleteTranslationByOriginalText(messageKey(originalText, message)); // 기존에 만든 DB 삭제 함수 사용
 
         // 5. 화면(UI)에서도 번역문 제거 (선택적이지만 권장)
         if (message.extra && message.extra.display_text) {
             logDebug(`Removing display_text from message ${messageId} extra data.`);
-            delete message.extra.display_text; // 또는 null로 설정: message.extra.display_text = null;
+            delete message.extra.display_text;
+            delete message.extra.original_translation_backup;
+            delete message.extra.lltVariant;
             await updateMessageBlock(messageId, message); // UI 업데이트
             await context.saveChat(); // 변경된 메시지 저장
             logDebug('UI display_text removed and chat saved.');
@@ -4339,307 +3486,6 @@ async function deleteTranslationById(messageIdStr, swipeNumberStr) {
     }
 }
 
-
-
-
-
-/**
- * 지정된 이름의 캐릭터가 SillyTavern에 존재하는지 확인합니다.
- * @param {string} characterName - 확인할 캐릭터의 이름
- * @returns {boolean} 캐릭터 존재 여부
- */
-function doesCharacterExist(characterName) {
-    const context = getContext(); // 이렇게 직접 호출
-    if (!context || !context.characters || !Array.isArray(context.characters)) {
-        // console.error(`DB_TOOL_SETUP 캐릭터 목록을 가져올 수 없습니다.`);
-        // getSillyTavernContext 내부에서 이미 오류를 알렸을 수 있으므로, 중복 알림 자제
-        return false;
-    }
-    const nameLower = characterName.toLowerCase();
-    return context.characters.some(char => char && typeof char.name === 'string' && char.name.toLowerCase() === nameLower);
-}
-
-/**
- * 지정된 정보로 SillyTavern에 새 캐릭터를 생성합니다.
- * @param {string} characterName - 생성할 캐릭터의 이름
- * @param {string} firstMessage - 캐릭터의 첫 번째 메시지 (소개말)
- * @returns {Promise<boolean>} 캐릭터 생성 성공 여부
- */
-async function createSillyTavernCharacter(characterName, firstMessage) {
-    const context = getContext(); // 이렇게 직접 호출
-    if (!context) return false;
-
-    const characterData = {
-        name: characterName,
-        description: `LLM 번역 DB 작업을 위해 자동으로 생성된 캐릭터입니다.`,
-        personality: "",
-        scenario: "",
-        first_mes: firstMessage,
-        mes_example: "",
-        data: {
-            name: characterName,
-            description: `LLM 번역 DB 작업을 위해 자동으로 생성된 캐릭터입니다.`,
-            personality: "",
-            scenario: "",
-            first_mes: firstMessage,
-            mes_example: "",
-            tags: ["llm_translation_db_char", "auto-created"],
-            avatar: 'none',
-            alternate_greetings: [],
-        },
-        avatar: 'none',
-        tags: ["llm_translation_db_char", "auto-created"],
-        spec: 'chara_card_v2',
-        spec_version: '2.0',
-    };
-
-    const formData = new FormData();
-    formData.append('avatar', new Blob([JSON.stringify(characterData)], { type: 'application/json' }), `${characterName}.json`);
-    formData.append('file_type', 'json');
-
-    const headers = context.getRequestHeaders ? context.getRequestHeaders() : {};
-    if (headers['Content-Type']) {
-        delete headers['Content-Type'];
-    }
-
-    try {
-        const response = await fetch('/api/characters/import', {
-            method: 'POST',
-            headers: headers,
-            body: formData,
-            cache: 'no-cache',
-        });
-
-        if (!response.ok) {
-            const errorText = await response.text();
-            console.error(`DB_TOOL_SETUP 캐릭터 '${characterName}' 가져오기 실패. 상태: ${response.status} - ${response.statusText}. 본문: ${errorText}`);
-            if (window.toastr) toastr.error(`캐릭터 '${characterName}' 생성 실패: ${response.statusText}`);
-            return false;
-        }
-
-        if (typeof context.getCharacters === 'function') {
-            await context.getCharacters();
-        }
-
-        if (window.toastr) toastr.success(`캐릭터 "${characterName}"이(가) 성공적으로 생성되었습니다!`);
-        return true;
-
-    } catch (error) {
-        console.error(`DB_TOOL_SETUP 캐릭터 "${characterName}" 생성 중 API 오류 발생:`, error);
-        if (window.toastr) toastr.error(`캐릭터 '${characterName}' 생성 중 오류: ${error.message || error}`);
-        return false;
-    }
-}
-
-/**
- * QuickReply API를 안전하게 가져옵니다.
- * @returns {object|null} QuickReply API 객체 또는 실패 시 null
- */
-function getQuickReplyApi() {
-    if (!window.quickReplyApi) {
-        console.error(`DB_TOOL_SETUP QuickReply API를 찾을 수 없습니다. QuickReply 확장이 설치 및 활성화되어 있는지 확인해주세요.`);
-        if (window.toastr) toastr.error('QuickReply API를 사용할 수 없습니다. 관련 확장을 확인해주세요.');
-        return null;
-    }
-    return window.quickReplyApi;
-}
-
-/**
- * 활성화된 첫 번째 전역 Quick Reply 세트의 이름을 가져옵니다.
- * @returns {string|null} 세트 이름 또는 찾지 못한 경우 null
- */
-function getFirstActiveGlobalQuickReplySetName() {
-    const quickReplyApi = getQuickReplyApi();
-    if (!quickReplyApi || !quickReplyApi.settings || !quickReplyApi.settings.config || !Array.isArray(quickReplyApi.settings.config.setList)) {
-        return null;
-    }
-
-    const setList = quickReplyApi.settings.config.setList;
-    const firstActiveSetItem = setList.find(item => item && item.isVisible === true);
-
-    if (firstActiveSetItem && firstActiveSetItem.set && typeof firstActiveSetItem.set.name === 'string' && firstActiveSetItem.set.name.trim() !== '') {
-        return firstActiveSetItem.set.name;
-    } else {
-        if (window.toastr && !firstActiveSetItem) toastr.info("활성화된 전역 Quick Reply 세트가 없습니다. QR 생성을 위해 먼저 세트를 활성화해주세요.");
-        else if (window.toastr) toastr.warning("활성 QR 세트는 찾았으나, 유효한 이름이 없습니다.");
-        return null;
-    }
-}
-
-/**
- * 지정된 Quick Reply 세트에 특정 레이블의 QR이 존재하는지 확인하고, 없으면 생성합니다.
- * @param {string} setName - QR 세트의 이름
- * @param {string} qrLabel - 생성하거나 확인할 QR의 레이블
- * @param {string} qrCommandString - QR에 설정할 명령어 문자열
- * @param {string} qrTitle - QR에 설정할 제목 (툴팁 등)
- * @returns {Promise<boolean>} QR이 준비되었는지 (존재하거나 성공적으로 생성되었는지) 여부
- */
-async function ensureQuickReplyExists(setName, qrLabel, qrCommandString, qrTitle) {
-    const quickReplyApi = getQuickReplyApi();
-    if (!quickReplyApi) return false;
-
-    let qrExists = !!quickReplyApi.getQrByLabel(setName, qrLabel);
-
-    if (qrExists) {
-        return true;
-    }
-
-    const qrProperties = {
-        message: qrCommandString,
-        icon: '',
-        showLabel: false,
-        title: qrTitle,
-        isHidden: false,
-        executeOnStartup: false,
-        executeOnUser: false,
-        executeOnAi: false,
-        executeOnChatChange: false,
-        executeOnGroupMemberDraft: false,
-        executeOnNewChat: false,
-        automationId: '',
-    };
-
-    try {
-        quickReplyApi.createQuickReply(setName, qrLabel, qrProperties);
-        if (window.toastr) toastr.info(`QR '${qrLabel}'이(가) 세트 '${setName}'에 생성되었습니다.`);
-        return true;
-    } catch (error) {
-        console.error(`DB_TOOL_SETUP QR '${qrLabel}' 생성 중 오류:`, error);
-        if (window.toastr) toastr.error(`QR '${qrLabel}' 생성 중 오류가 발생했습니다: ${error.message}`);
-        return false;
-    }
-}
-
-/**
- * 지정된 이름의 캐릭터가 존재하는지 확인하고, 없으면 생성합니다.
- * @param {string} characterName - 확인할 캐릭터의 이름
- * @param {string} firstMessage - 캐릭터 생성 시 사용할 첫 번째 메시지
- * @returns {Promise<boolean>} 캐릭터가 준비되었는지 (존재하거나 성공적으로 생성되었는지) 여부
- */
-async function ensureCharacterExists(characterName, firstMessage) {
-    let charExists = doesCharacterExist(characterName);
-
-    if (charExists) {
-        return true;
-    }
-
-    if (window.toastr) toastr.info(`필요한 캐릭터 '${characterName}'을(를) 찾을 수 없습니다. 생성을 시도합니다...`);
-
-    const creationSuccess = await createSillyTavernCharacter(characterName, firstMessage);
-    if (creationSuccess) {
-        return true;
-    } else {
-        return false;
-    }
-}
-
-/**
- * LLM 번역 DB 관리를 위한 QR과 캐릭터를 준비(확인 및 생성)합니다.
- * 이 함수는 사용자가 버튼을 클릭했을 때 호출됩니다.
- */
-async function prepareQrAndCharacterForDbManagement() {
-    const targetCharName = "llm번역DB백업용";
-    const targetCharFirstMessage = `LLM 번역 DB 관리 캐릭터입니다. 다음 명령어를 사용할 수 있습니다:\n\n채팅 백업(업로드)\n/llmDBUploadBackup\n\n채팅 복원(다운로드+등록된 DB삭제)\n/llmDBDownloadRestore | /llmDBmetaClearBackup`;
-
-    const qrLabel = 'llm번역DB관리';
-    const qrTitle = 'LLM 번역 DB 관리';
-    const qrCommandString = `
-/let mainMenu {:
-    /buttons labels=["(업로드)백업", "(다운로드)복원"] -LLM 번역 DB 관리-<br><br>어떤 작업을 하시겠습니까? |
-    /let choice {{pipe}} |
-
-    /if left={{var::choice}} right="(업로드)백업" rule=eq /:llmDBUpload |
-    /if left={{var::choice}} right="(다운로드)복원" rule=eq /:llmDBDownload |
-    /if left={{var::choice}} right="" rule=eq {: /abort :} |
-    /:mainMenu | 
-:} |
-
-/let llmDBUpload {:
-    /go ${targetCharName} | /delay 1000 | /llmDBUploadBackup |
-    /abort |
-:} |
-
-/let llmDBDownload {:
-    /go ${targetCharName} | /llmDBDownloadRestore | /llmDBmetaClearBackup |
-    /abort |
-:} |
-
-/:mainMenu |
-    `.trim();
-
-    try {
-        const activeQrSetName = getFirstActiveGlobalQuickReplySetName();
-        if (!activeQrSetName) {
-            if (window.toastr) toastr.error("활성화된 전역 QR 세트를 찾을 수 없습니다. QR 관련 작업을 진행할 수 없습니다.");
-            return;
-        }
-
-        const quickReplyApi = getQuickReplyApi(); // API 한번만 호출
-        const initialQrExists = quickReplyApi ? !!quickReplyApi.getQrByLabel(activeQrSetName, qrLabel) : false;
-        const initialCharExists = doesCharacterExist(targetCharName);
-
-        let qrReady = await ensureQuickReplyExists(activeQrSetName, qrLabel, qrCommandString, qrTitle);
-        let charReady = await ensureCharacterExists(targetCharName, targetCharFirstMessage);
-
-        let qrCreatedThisTime = qrReady && !initialQrExists;
-        let charCreatedThisTime = charReady && !initialCharExists;
-        let actionTakenThisTime = qrCreatedThisTime || charCreatedThisTime;
-
-        if (qrReady && charReady) {
-            if (actionTakenThisTime) {
-                let message = "DB 관리 기능 설정 진행: ";
-                if (qrCreatedThisTime && charCreatedThisTime) message += `QR '${qrLabel}' 및 캐릭터 '${targetCharName}'이(가) 준비되었습니다.`;
-                else if (qrCreatedThisTime) message += `QR '${qrLabel}'이(가) 준비되었습니다.`;
-                else if (charCreatedThisTime) message += `캐릭터 '${targetCharName}'이(가) 준비되었습니다.`;
-                message += " 버튼을 다시 클릭하여 작업을 시작하세요.";
-                if (window.toastr) toastr.success(message);
-            } else {
-                const readyMessage = `DB 관리 기능('${qrLabel}' QR, '${targetCharName}' 캐릭터) 사용 준비가 완료되었습니다. 버튼을 다시 클릭하여 작업을 시작하세요.`;
-                if (window.toastr) toastr.info(readyMessage);
-            }
-        } else {
-            let failMessage = "DB 관리 기능 설정 실패: ";
-            if (!qrReady) failMessage += `QR '${qrLabel}' 준비에 실패했습니다. `;
-            if (!charReady) failMessage += `캐릭터 '${targetCharName}' 준비에 실패했습니다.`;
-            if (window.toastr) toastr.error(failMessage);
-            console.error(`DB_TOOL_SETUP ${failMessage}`);
-        }
-
-    } catch (ex) {
-        console.error(`DB 관리 기능 준비 중 예외 발생 ('${qrLabel}'):`, ex);
-        if (window.toastr) toastr.error(`작업 중 오류가 발생했습니다: ${ex.message}`);
-    }
-}
-
-//----------v3 end
-/**
- * 연속된 백틱을 하나로 줄이고, 홀수 개의 백틱이 있을 경우 마지막에 백틱을 추가합니다.
- * (코드 블록 깨짐 방지 목적)
- * @param {string} input - 처리할 문자열
- * @returns {string} 처리된 문자열
- */
-function correctBackticks(input) {
-	return input;
-    // 입력값이 문자열이 아니거나 비어있으면 그대로 반환
-    if (typeof input !== 'string' || input === null) {
-        return input;
-    }
-
-    // 연속된 백틱을 하나로 줄이는 처리
-    let correctedInput = input.replace(/`{2,}/g, '`');
-
-    // 백틱(`)의 개수를 셈
-    const backtickCount = (correctedInput.match(/`/g) || []).length;
-
-    // 백틱이 홀수개일 경우
-    if (backtickCount % 2 !== 0) {
-        // 문자열의 끝에 백틱 추가 (단, 이미 백틱으로 끝나면 짝수를 위해 하나 더 붙임)
-        correctedInput += '`';
-    }
-
-    // 백틱이 짝수개일 경우 원본(연속 백틱 처리된) 그대로 반환
-    return correctedInput;
-}
 // [추가] 정규식 목록을 통합하여 가져오는 헬퍼 함수
 function getCombinedRegexes() {
     const specialBlockRegexes = [
@@ -4651,7 +3497,6 @@ function getCombinedRegexes() {
 		/<UpdateVariable>[\s\S]*?<\/UpdateVariable>/gi,
         /<StatusPlaceHolderImpl\s*\/?>/gi
     ];
-
 
     // 사용자 정의 정규식 추가
     if (extensionSettings.user_defined_regexes && Array.isArray(extensionSettings.user_defined_regexes)) {
@@ -4675,46 +3520,6 @@ function getCombinedRegexes() {
     return specialBlockRegexes;
 }
 
-// 접기 금지 정규식 목록 가져오기
-function getNoFoldRegexes() {
-    // 기본 접기 금지 정규식 추가	
-    const regexes = [
-        /\{\{img::.*?\}\}/gi,
-        /<UpdateVariable>[\s\S]*?<\/UpdateVariable>/gi,
-        /<StatusPlaceHolderImpl\s*\/?>/gi,
-        
-        // 코드 블록
-        ///^```[\s\S]*?```$/gm,
-        
-        // HTML (두 가지 케이스)
-        /^<!DOCTYPE[\s\S]*?<\/html>/gi,  // DOCTYPE 포함
-        /<html[\s\S]*?<\/html>/gi         // html 태그만
-    ];
-    // ... 사용자 정의 추가
-	
-    if (extensionSettings.user_no_fold_regexes && Array.isArray(extensionSettings.user_no_fold_regexes)) {
-        extensionSettings.user_no_fold_regexes.forEach(regexStr => {
-            if (!regexStr || !regexStr.trim()) return;
-            try {
-                const trimmedStr = regexStr.trim();
-                let regex;
-                // /pattern/flags 형태 처리
-                const match = trimmedStr.match(/^\/(.*?)\/([a-z]*)$/);
-                if (match) {
-                    regex = new RegExp(match[1], match[2] || 'gi');
-                } else {
-                    regex = new RegExp(trimmedStr, 'gi');
-                }
-                regexes.push(regex);
-            } catch (e) {
-                console.error('[LLM Translator] Invalid no-fold regex:', regexStr, e);
-            }
-        });
-    }
-    return regexes;
-}
-
-
 // [추가] UI 업데이트 이벤트 발송 헬퍼 함수
 function emitTranslationUIUpdate(messageId, type) {
     const context = getContext();
@@ -4729,171 +3534,6 @@ function emitTranslationUIUpdate(messageId, type) {
         messageId: msgIdString,
         type: type // 'translation', 'retranslation', 'toggle', 'show_original', 'edit_save'
     });
-}
-
-
-/**
- * [리팩토링 2] 분석기 (Aligner) - 이중 마스킹 구조
- * 원문과 번역문을 분석하여 짝을 맞추고, 각 블록의 속성(접기 여부 등)을 결정합니다.
- * 
- * 주요 개선사항:
- * - getCombinedRegexes: 번역 보호 (번역 API 통과 불가)
- * - getNoFoldRegexes: UI 접기 금지 (렌더링 보호)
- * - 이중 마스킹으로 블록 단위 정규식 처리 가능
- */
-
-// ============================================================================
-// 메인 함수: analyzeAndAlignSegments
-// ============================================================================
-/**
- * [리팩토링 V3] 메인 프로세서 - 수정 완료본
- * 기존의 복잡한 세그먼트/라인 매칭 로직을 폐기하고,
- * '선결 마스킹 -> 스켈레톤 추출 -> 주입 -> 교차 복원'의 5단계 파이프라인으로 처리합니다.
- */
-function processTranslationText(originalText, translatedText) {
-    const displayMode = extensionSettings.translation_display_mode || 'disabled';
-
-    // 0. 기본 모드 체크 (빠른 반환)
-    if (displayMode === 'disabled') {
-        return correctBackticks(translatedText || ''); // ✅ 수정 3: correctBackticks 추가
-    }
-
-    try {
-        // 1. 선결 마스킹 (Phase 1: Isolation)
-        // 원문과 번역문에서 특수 블록(태그, 코드 등)을 미리 격리합니다.
-        const origData = applyIsolation(originalText, 'ORIG');
-        const transData = applyIsolation(translatedText, 'TRANS');
-
-        // 2. 구조 분석 (Phase 2: Structure Analysis)
-        // 번역문의 줄바꿈과 마스킹 위치를 기준으로 '골격(Skeleton)'을 만듭니다.
-        // 동시에 '순수 텍스트(Queue)'를 추출합니다.
-        const { skeleton, textQueue: transQueue } = analyzeStructure(transData.maskedText);
-        const origQueue = extractPureText(origData.maskedText);
-
-        // 3. 매칭 및 렌더링 (Phase 3 & 4: Matching & Rendering)
-        // 설정과 큐의 상태에 따라 '통짜 모드' 또는 '인터리브 모드'로 HTML을 생성합니다.
-        // ✅ 수정 2: origData, transData 전체 객체 전달
-        let finalHtml = renderTranslation(
-            skeleton,
-            transQueue,
-            origQueue,
-            displayMode,
-            origData,  // 전체 객체 전달
-            transData  // 전체 객체 전달
-        );
-
-        // 4. 최종 복원 (Phase 5: Restoration)
-        // 격리해둔 마스킹 내용을 원래 자리로 되돌립니다. (교차 복원 포함)
-        finalHtml = restoreContent(finalHtml, transData.map, origData.map);
-
-        return correctBackticks(finalHtml);
-
-    } catch (error) {
-        console.error('[LLM Translator] Error in processTranslationText:', error);
-        // ✅ 수정 4: toastr.error 추가
-        if (window.toastr) {
-            toastr.error('번역문 처리 중 오류가 발생했습니다.');
-        }
-        // 치명적 오류 발생 시 최소한 번역문이라도 보여줌 (안전장치)
-        return correctBackticks(translatedText || '');
-    }
-}
-
-// ============================================================================
-// Phase 1: Isolation (마스킹 격리)
-// ============================================================================
-
-function applyIsolation(text, source) {
-    if (!text) return { maskedText: '', map: {}, hasMask: false };
-
-    let currentText = text;
-    const map = {};
-    let maskCounter = 0;
-
-    // 0. 선제 마스킹: 원본 텍스트에 토큰 패턴이 이미 존재하는 경우 보호
-    // (사용자가 입력했거나 LLM이 생성한 __MASK_...__ 패턴을 먼저 마스킹)
-    const tokenPattern = /__MASK_[A-Z]+_(ORIG|TRANS)_\d+__/g;
-    currentText = currentText.replace(tokenPattern, (match) => {
-        const token = `__MASK_PREEXIST_${source}_${maskCounter}__`;
-        map[token] = match; // 토큰 자체를 원본으로 저장
-        maskCounter++;
-        return token;
-    });
-
-    // 1. Combined(번역보호) -> 2. NoFold(접기보호) 순서로 처리
-    const regexGroups = [
-        { regexes: getCombinedRegexes(), type: 'COMBINED' },
-        { regexes: getNoFoldRegexes(), type: 'NOFOLD' }
-    ];
-
-    regexGroups.forEach(group => {
-        group.regexes.forEach(regex => {
-            currentText = currentText.replace(regex, (match) => {
-                // 토큰 형식: __MASK_타입_출처_ID__
-                // 예: __MASK_COMBINED_ORIG_0__
-                const token = `__MASK_${group.type}_${source}_${maskCounter}__`;
-                map[token] = match;
-                maskCounter++;
-                return token;
-            });
-        });
-    });
-
-    return {
-        maskedText: currentText,
-        map: map,
-        hasMask: maskCounter > 0
-    };
-}
-
-// ============================================================================
-// Phase 2: Structure Analysis (골격 및 큐 추출)
-// ============================================================================
-function analyzeStructure(text) {
-    const skeleton = [];
-    const textQueue = [];
-    
-    // 줄 단위 분해
-    const lines = text.split('\n');
-    let inCodeBlock = false;
-
-    lines.forEach(line => {
-        const trimmedLine = line.trim();
-        
-        // 코드 블록 펜스 감지 (백틱 3개 이상)
-        const isCodeFence = /^\s*`{3,}/.test(line);
-
-        if (isCodeFence) {
-            inCodeBlock = !inCodeBlock;
-            // 펜스 라인은 구조 유지(SKELETON)
-            skeleton.push({ type: 'SKELETON', content: line });
-            return;
-        }
-
-        if (inCodeBlock) {
-            // 코드 블록 내부 내용은 무조건 SKELETON (접기 태그 침투 방지)
-            skeleton.push({ type: 'SKELETON', content: line });
-            return;
-        }
-
-        // --- 코드 블록 밖의 일반 로직 ---
-
-        // 1. 마스킹 토큰
-        if (/^__MASK_[A-Z]+_[A-Z]+_\d+__$/.test(trimmedLine)) {
-            skeleton.push({ type: 'MASK', content: trimmedLine });
-        }
-        // 2. 빈 줄
-        else if (trimmedLine === '') {
-            skeleton.push({ type: 'EMPTY', content: line });
-        }
-        // 3. 접기 대상 텍스트
-        else {
-            skeleton.push({ type: 'TEXT', content: line });
-            textQueue.push(line);
-        }
-    });
-
-    return { skeleton, textQueue };
 }
 
 function extractPureText(text) {
@@ -4922,162 +3562,6 @@ function extractPureText(text) {
 
     return queue;
 }
-
-// ============================================================================
-// Phase 3 & 4: Matching & Rendering (렌더링 전략 결정 및 조립)
-// ============================================================================
-
-// ✅ 수정 2: 함수 시그니처 변경 (origData, transData 전체 객체 받음)
-function renderTranslation(skeleton, transQueue, origQueue, displayMode, origData, transData) {
-    const forceSequential = extensionSettings.force_sequential_matching;
-    const isLengthMismatch = transQueue.length !== origQueue.length;
-    const hasMask = origData.hasMask || transData.hasMask;
-
-    // [전략 결정]
-    // 강제 맞추기 옵션이 꺼져 있고, 문단 수가 다르면 -> '통짜 모드'로 안전하게 표시
-    if (!forceSequential && isLengthMismatch) {
-        if (window.toastr) toastr.warning('문단 불일치: 전체를 하나로 표시합니다.');
-        // ✅ 수정 1: maskedText 전달
-        return renderAllInOne(
-            transQueue, 
-            origQueue, 
-            displayMode, 
-            hasMask, 
-            skeleton,
-            origData.maskedText,
-            transData.maskedText
-        );
-    }
-
-    // 그 외(옵션 켜짐 OR 개수 일치) -> '인터리브 모드' (1:1 접기)
-    return renderInterleaved(skeleton, transQueue, origQueue, displayMode);
-}
-
-// ✅ 수정 1: 함수 시그니처 변경 및 로직 수정
-function renderAllInOne(transQueue, origQueue, displayMode, hasMask, skeleton,
-                        origMaskedText, transMaskedText) {
-    // 원문/번역문 전체 재구성 (구조 보존)
-    const fullTransText = transMaskedText; // 번역문 전체 (마스킹 포함)
-    const fullOrigText = origMaskedText;   // 원문 전체 (마스킹 포함)
-    
-    const separator = '\n\n';
-
-    // 1. 마스킹이 포함된 경우 -> 태그 없이 순수 텍스트 연결 (안전성 최우선)
-    if (hasMask) {
-        if (displayMode === 'original_first') {
-            return fullOrigText + separator + fullTransText;
-        }
-        return fullTransText + separator + fullOrigText;
-    }
-
-    // 2. 텍스트만 있는 경우 -> <details> 사용 가능
-    if (displayMode === 'original_first') {
-        return `<details class="llm-translator-details mode-original-first">
-            <summary class="llm-translator-summary">${fullOrigText}</summary>
-            ${fullTransText}
-        </details>`;
-    }
-    
-    // 기본 (folded, unfolded 등)
-    return `<details class="llm-translator-details mode-folded">
-        <summary class="llm-translator-summary">${fullTransText}</summary>
-        ${fullOrigText}
-    </details>`;
-}
-
-function renderInterleaved(skeleton, transQueue, origQueue, displayMode) {
-    let htmlParts = [];
-    let origIndex = 0;
-
-    skeleton.forEach(node => {
-        // SKELETON 타입 추가 (그대로 출력)
-        if (node.type === 'MASK' || node.type === 'EMPTY' || node.type === 'SKELETON') {
-            htmlParts.push(node.content);
-        } 
-        else if (node.type === 'TEXT') {
-            // 접기 대상: 큐에서 하나씩 꺼냄
-            const transText = node.content; // === transQueue.shift() 와 논리적으로 같음
-            
-            // 짝지을 원문이 있으면 가져오고, 없으면 빈 문자열
-            const origText = (origIndex < origQueue.length) ? origQueue[origIndex] : '';
-            origIndex++;
-            htmlParts.push(createDetailsTag(transText, origText, displayMode));
-        }
-    });
-
-    return htmlParts.join('\n');
-}
-
-function createDetailsTag(transText, origText, displayMode) {
-    // Unfolded 모드
-    if (displayMode === 'unfolded') {
-        return `<span class="translated_text mode-unfolded">${transText}</span><br>` +
-               `<span class="original_text mode-unfolded">${origText}</span>`;
-    }
-    // Original First 모드
-    if (displayMode === 'original_first') {
-        return `<details class="llm-translator-details mode-original-first">` +
-               `<summary class="llm-translator-summary"><span class="original_text clickable-text-org">${origText}</span></summary>` +
-               `<span class="translated_text">${transText}</span>` +
-               `</details>`;
-    }
-    // Default (Folded)
-    return `<details class="llm-translator-details mode-folded">` +
-           `<summary class="llm-translator-summary"><span class="translated_text clickable-text-org">${transText}</span></summary>` +
-           `<span class="original_text">${origText}</span>` +
-           `</details>`;
-}
-
-// ============================================================================
-// Phase 5: Restoration (교차 복원)
-// ============================================================================
-function restoreContent(html, transMap, origMap) {
-    let currentHtml = html;
-    let loopCount = 0;
-    const MAX_LOOP = 10; // 무한 루프 방지
-
-    while (loopCount < MAX_LOOP) {
-        let hasChanged = false;
-
-        currentHtml = currentHtml.replace(/__MASK_([A-Z]+)_([A-Z]+)_(\d+)__/g, (match, type, source, id) => {
-            let replacement = null;
-
-            // 1. 제 짝(Map)에서 찾기
-            if (source === 'TRANS' && transMap[match]) replacement = transMap[match];
-            else if (source === 'ORIG' && origMap[match]) replacement = origMap[match];
-
-            // 2. 교차 복원
-            else if (source === 'TRANS') {
-                const crossKey = match.replace('_TRANS_', '_ORIG_');
-                if (origMap[crossKey]) replacement = origMap[crossKey];
-            }
-            else if (source === 'ORIG') {
-                const crossKey = match.replace('_ORIG_', '_TRANS_');
-                if (transMap[crossKey]) replacement = transMap[crossKey];
-            }
-
-            if (replacement !== null) {
-                hasChanged = true;
-                return replacement;
-            }
-            return match;
-        });
-
-        if (!hasChanged) break; // 더 이상 바뀐 게 없으면 탈출
-        loopCount++;
-    }
-
-    return currentHtml;
-}
-
-
-
-
-
-
-
-
-
 
 SlashCommandParser.addCommandObject(SlashCommand.fromProps({
     name: 'LlmTranslateLast',
@@ -5248,31 +3732,6 @@ SlashCommandParser.addCommandObject(SlashCommand.fromProps({
         }),
     ],
 }));
-
-
-
-
-SlashCommandParser.addCommandObject(SlashCommand.fromProps({
-    name: 'llmDBUploadBackup',
-    callback: backupTranslationsToMetadata,
-    helpString: 'LLM 번역 캐시를 현재 채팅 메타데이터에 백업합니다. (백업용 채팅에서 실행 권장)',
-    returns: '백업 진행 및 결과 알림 (toastr)',
-}));
-
-SlashCommandParser.addCommandObject(SlashCommand.fromProps({
-    name: 'llmDBDownloadRestore',
-    callback: restoreTranslationsFromMetadata, // Add-Only + Progress Bar 버전
-    helpString: '현재 채팅 메타데이터의 백업에서 번역 캐시를 복원/병합합니다 (없는 데이터만 추가).',
-    returns: '복원 진행(프로그레스 바) 및 결과 알림 (toastr)',
-}));
-
-SlashCommandParser.addCommandObject(SlashCommand.fromProps({
-    name: 'llmDBmetaClearBackup',
-    callback: clearBackupFromMetadata,
-    helpString: '현재 채팅 메타데이터에서 LLM 번역 캐시 백업을 삭제합니다 (영구 삭제).',
-    returns: '삭제 확인 팝업 및 결과 알림 (toastr)',
-}));
-
 //	/llmGetTranslation messageId={{lastMessageId}}
 SlashCommandParser.addCommandObject(SlashCommand.fromProps({
     /**
@@ -5325,58 +3784,6 @@ SlashCommandParser.addCommandObject(SlashCommand.fromProps({
     returns: '번역문 또는 오류/정보 메시지',
 }));
 
-//	/llmDBDeleteTranslation messageId={{lastMessageId}}
-SlashCommandParser.addCommandObject(SlashCommand.fromProps({
-    /**
-     * 슬래시 커맨드 이름: /llmDBDeleteTranslation
-     * 기능: 지정된 메시지 ID (및 선택적 스와이프 번호)에 해당하는 번역 데이터를 DB에서 삭제합니다.
-     * 사용법: /llmDBDeleteTranslation messageId=<ID> [swipeNumber=<번호>]
-     */
-    name: 'llmDBDeleteTranslation', // 이름은 그대로 유지하거나 원하는 대로 변경 (예: llmDeleteTranslation)
-    /**
-     * 호출될 콜백 함수: 이제 객체(parsedArgs)를 인수로 받습니다.
-     */
-    callback: async (parsedArgs) => {
-        const DEBUG_PREFIX_CMD = `[${extensionName} - Cmd /llmDBDeleteTranslation]`;
-        logDebug(`${DEBUG_PREFIX_CMD} Executing with args:`, parsedArgs);
-
-        // 객체에서 messageId와 swipeNumber 추출 (값이 문자열일 수 있음에 유의)
-        const messageIdStr = validateAndNormalizeMessageId(parsedArgs.messageId);
-        const swipeNumberStr = parsedArgs.swipeNumber; // optional이므로 undefined일 수 있음
-
-        // deleteTranslationById 함수 호출 (이 함수는 내부적으로 문자열 ID를 숫자로 변환함)
-        // swipeNumberStr가 undefined여도 deleteTranslationById 함수에서 처리 가능
-        return await deleteTranslationById(messageIdStr, swipeNumberStr);
-    },
-    /**
-     * 도움말: 사용자가 /help llmDBDeleteTranslation 을 입력했을 때 표시될 설명입니다.
-     * 사용법 예시를 named argument 방식으로 수정합니다.
-     */
-    helpString: '지정한 메시지 ID (및 선택적 스와이프 번호)의 LLM 번역 기록(DB) 및 화면 표시를 삭제합니다. messageId를 생략하면 마지막 메시지를 대상으로 합니다.\n사용법: /llmDBDeleteTranslation [messageId=<메시지ID>] [swipeNumber=<스와이프번호>]',
-    /**
-     * 이름 기반 인수 정의: namedArgumentList 사용
-     */
-    namedArgumentList: [
-        SlashCommandNamedArgument.fromProps({
-            name: 'messageId', // 인수 이름 (예: messageId=123)
-            description: '삭제할 번역이 있는 메시지의 숫자 ID',
-            isRequired: false, // 필수 인수
-            defaultValue: '{{lastMessageId}}',
-            typeList: [ARGUMENT_TYPE.STRING], // 'last'도 받을 수 있도록 STRING 타입으로 변경
-        }),
-        SlashCommandNamedArgument.fromProps({
-            name: 'swipeNumber', // 인수 이름 (예: swipeNumber=2)
-            description: '삭제할 스와이프 번호 (1부터 시작). 생략 시 현재 활성화된 스와이프/메시지 기준.',
-            isRequired: false, // 선택적 인수
-            typeList: [ARGUMENT_TYPE.INTEGER], // 예상 타입
-            // defaultValue: undefined, // 기본값은 설정 안 함 (콜백에서 undefined 체크)
-        }),
-    ],
-    /**
-     * 반환값 설명: 콜백 함수의 반환값 유형에 대한 설명 (참고용).
-     */
-    returns: '삭제 작업 성공/실패/정보 메시지',
-}));
 // 기존 llmTranslate 수정: prompt 인수 추가
 SlashCommandParser.addCommandObject(SlashCommand.fromProps({
     name: 'llmTranslate',
@@ -5528,7 +3935,6 @@ SlashCommandParser.addCommandObject(SlashCommand.fromProps({
     returns: '범위 내 번역문들을 연결한 텍스트',
 }));
 
-
 logDebug('Slash Commands registered successfully.');
 
 // 프롬프트 관리를 위한 클래스 정의
@@ -5587,8 +3993,6 @@ class PromptManager {
             saveSettingsDebounced();
         });
 
-
-
         // 프롬프트 저장 버튼 이벤트 리스너
         $(document).off('click', '#prompt_save_button').on('click', '#prompt_save_button', () => {
             this.saveCurrentPrompt();
@@ -5630,11 +4034,11 @@ class PromptManager {
 
         // 4. 유틸리티 프롬프트들 (맨 아래)
         const utilityPrompts = [
-            { value: 'llm_prompt_retranslate_correction', text: '⚙️ 재번역 (교정) 프롬프트' },
-            { value: 'llm_prompt_retranslate_guidance', text: '⚙️ 재번역 (지침교정) 프롬프트' },
-            { value: 'llm_prompt_retranslate_paragraph', text: '⚙️ 재번역 (문단 수 맞추기) 프롬프트' },
-            { value: 'llm_prompt_input', text: '⚙️ 입력 번역 프롬프트' },
-            { value: 'llm_prefill_content', text: '⚙️ 프리필' }
+            { value: 'llm_prompt_retranslate_correction', text: '재번역 (교정) 프롬프트' },
+            { value: 'llm_prompt_retranslate_guidance', text: '재번역 (지침교정) 프롬프트' },
+            { value: 'llm_prompt_retranslate_paragraph', text: '재번역 (문단 수 맞추기) 프롬프트' },
+            { value: 'llm_prompt_input', text: '입력 번역 프롬프트' },
+            { value: 'llm_prefill_content', text: '프리필' }
         ];
 
         utilityPrompts.forEach(prompt => {
@@ -5679,28 +4083,9 @@ class PromptManager {
     }
 
     async showAddPromptDialog() {
-        // 다이얼로그 컨텐츠 생성
-        const wrapper = document.createElement('div');
-        wrapper.classList.add('prompt-add-dialog');
-        wrapper.innerHTML = `
-            <div class="prompt-form">
-                <div class="prompt-title">프롬프트 추가</div>
-                <div class="prompt-form-group">
-                    <input type="text" id="promptTitle" class="text_pole wide" placeholder="프롬프트 이름을 입력하세요" required>
-                </div>
-            </div>
-        `;
-
-        // SillyTavern의 팝업 시스템 사용
-        const result = await callPopup(wrapper, 'confirm', '프롬프트 추가');
-
-        if (!result) {
-            return; // 취소 버튼 클릭 또는 팝업 닫힘
-        }
-
-        // 입력값 가져오기
-        const title = document.getElementById('promptTitle').value.trim();
-
+        const name = await callGenericPopup('프롬프트 이름', POPUP_TYPE.INPUT, '');
+        if (typeof name !== 'string') return;
+        const title = name.trim();
         if (!title) {
             toastr.warning('프롬프트 이름을 입력해주세요.');
             return;
@@ -5719,8 +4104,6 @@ class PromptManager {
         this.updatePromptDropdown();
         toastr.success('새 프롬프트가 추가되었습니다.');
     }
-
-
 
     deleteSelectedPrompt() {
         const promptSelect = document.getElementById('prompt_select');
@@ -5951,49 +4334,6 @@ class PresetManager {
     }
 
     async saveCurrentPreset() {
-    /*
-		// --- [디버깅 로그 시작] ---
-        console.group('🛑 [LLM Translator] 프리셋 저장/갱신 데이터 검증');
-        
-        // 1. extensionSettings 상태 확인
-        const extPrompts = extensionSettings.customPrompts || [];
-        console.log('1. extensionSettings.customPrompts (설정 변수):');
-        console.log('   - 참조(Reference):', extPrompts);
-        console.log('   - 개수:', extPrompts.length);
-        if (extPrompts.length > 0) {
-            console.log('   - 마지막 아이템:', extPrompts[extPrompts.length - 1].title);
-        }
-
-        // 2. promptManager 상태 확인
-        const pmPrompts = (typeof promptManager !== 'undefined' && promptManager) ? promptManager.customPrompts : 'promptManager 없음';
-        console.log('2. promptManager.customPrompts (매니저 원본):');
-        console.log('   - 참조(Reference):', pmPrompts);
-        console.log('   - 개수:', Array.isArray(pmPrompts) ? pmPrompts.length : 'N/A');
-        if (Array.isArray(pmPrompts) && pmPrompts.length > 0) {
-            console.log('   - 마지막 아이템:', pmPrompts[pmPrompts.length - 1].title);
-        }
-
-        // 3. 비교 분석
-        if (Array.isArray(pmPrompts)) {
-            const isRefSame = extPrompts === pmPrompts;
-            const isContentSame = JSON.stringify(extPrompts) === JSON.stringify(pmPrompts);
-            
-            console.log(`3. 진단 결과:`);
-            console.log(`   - 메모리 주소 일치 여부 (===): ${isRefSame ? '✅ 일치 (같은 객체)' : '❌ 불일치 (다른 객체)'}`);
-            console.log(`   - 데이터 내용 일치 여부: ${isContentSame ? '✅ 일치' : '❌ 불일치 (데이터가 다름!)'}`);
-
-            if (!isRefSame && !isContentSame) {
-                console.error('🚨 [치명적] extensionSettings가 promptManager의 최신 데이터를 반영하지 못하고 있습니다!');
-                console.error('   -> 지금 저장하면 extensionSettings의 구버전 데이터가 저장됩니다.');
-            } else if (!isRefSame && isContentSame) {
-                console.warn('⚠️ [주의] 데이터 내용은 같지만 참조가 끊어져 있습니다. 추후 동기화 문제가 발생할 수 있습니다.');
-            }
-        }
-        console.groupEnd();
-        // --- [디버깅 로그 끝] ---
-		*/
-		
-		// 팝업 띄우기 BEFORE 스냅샷
 		let presetName = await callGenericPopup(
 			'저장할 프리셋의 이름을 입력하세요:',
 			POPUP_TYPE.INPUT,
@@ -6012,14 +4352,11 @@ class PresetManager {
 		}
 
 		// 즉시 스냅샷
-		const settingsSnapshot = simpleDeepClone(extensionSettings);
+		const settingsSnapshot = simpleDeepClone(modelSettings(extensionSettings));
 		const customPromptsSnapshot = simpleDeepClone(
 			promptManager?.customPrompts || extensionSettings.customPrompts || []
 		);
 
-		// 재귀 방지
-		if (settingsSnapshot.presets) delete settingsSnapshot.presets;
-		if (settingsSnapshot.customPrompts) delete settingsSnapshot.customPrompts;
 
 		const newPreset = {
 			id: `preset_${Date.now()}`,
@@ -6054,35 +4391,11 @@ class PresetManager {
         const loadedSettings = simpleDeepClone(preset.settings);
         const loadedCustomPrompts = simpleDeepClone(preset.customPrompts || []);
 
-        // 2. 현재 내 프리셋 목록 백업 (설정 초기화 시 날아가지 않도록)
-        const myCurrentPresets = this.presets; 
+        replaceModelSettings(extensionSettings, loadedSettings);
 
-        // 3. 기존 설정 싹 지우기 (여기서 customPrompts도 같이 지워짐)
-        Object.keys(extensionSettings).forEach(key => {
-            delete extensionSettings[key];
-        });
-
-        // 4. 설정 덮어쓰기 (이 시점에는 loadedSettings 안에 customPrompts가 없음)
-        Object.assign(extensionSettings, loadedSettings);
-
-        // 5. [중요 수정] 백업해둔 데이터 복구 (순서 중요: Object.assign 이후에 실행)
-        extensionSettings.presets = myCurrentPresets;
         extensionSettings.customPrompts = loadedCustomPrompts;
-
-        // 6. 클래스 변수 동기화 및 매니저 리로드
-        this.presets = myCurrentPresets; 
-        
-        if (promptManager) {
-            promptManager.loadFromSettings(); 
-        }
-
-        // 7. UI 및 설정 저장
+        promptManager?.loadFromSettings();
         loadSettings();
-
-        if (promptManager && typeof promptManager.loadPromptToEditor === 'function') {
-            promptManager.loadPromptToEditor();
-        }
-
         this.updatePresetDropdown();
         $('#llm_preset_select').val(selectedId);
 
@@ -6092,49 +4405,6 @@ class PresetManager {
 
     // 선택된 프리셋을 현재 설정으로 업데이트 (확인창 있음)
     async updateSelectedPreset() {
-		/*
-		// --- [디버깅 로그 시작] ---
-        console.group('🛑 [LLM Translator] 프리셋 저장/갱신 데이터 검증');
-        
-        // 1. extensionSettings 상태 확인
-        const extPrompts = extensionSettings.customPrompts || [];
-        console.log('1. extensionSettings.customPrompts (설정 변수):');
-        console.log('   - 참조(Reference):', extPrompts);
-        console.log('   - 개수:', extPrompts.length);
-        if (extPrompts.length > 0) {
-            console.log('   - 마지막 아이템:', extPrompts[extPrompts.length - 1].title);
-        }
-
-        // 2. promptManager 상태 확인
-        const pmPrompts = (typeof promptManager !== 'undefined' && promptManager) ? promptManager.customPrompts : 'promptManager 없음';
-        console.log('2. promptManager.customPrompts (매니저 원본):');
-        console.log('   - 참조(Reference):', pmPrompts);
-        console.log('   - 개수:', Array.isArray(pmPrompts) ? pmPrompts.length : 'N/A');
-        if (Array.isArray(pmPrompts) && pmPrompts.length > 0) {
-            console.log('   - 마지막 아이템:', pmPrompts[pmPrompts.length - 1].title);
-        }
-
-        // 3. 비교 분석
-        if (Array.isArray(pmPrompts)) {
-            const isRefSame = extPrompts === pmPrompts;
-            const isContentSame = JSON.stringify(extPrompts) === JSON.stringify(pmPrompts);
-            
-            console.log(`3. 진단 결과:`);
-            console.log(`   - 메모리 주소 일치 여부 (===): ${isRefSame ? '✅ 일치 (같은 객체)' : '❌ 불일치 (다른 객체)'}`);
-            console.log(`   - 데이터 내용 일치 여부: ${isContentSame ? '✅ 일치' : '❌ 불일치 (데이터가 다름!)'}`);
-
-            if (!isRefSame && !isContentSame) {
-                console.error('🚨 [치명적] extensionSettings가 promptManager의 최신 데이터를 반영하지 못하고 있습니다!');
-                console.error('   -> 지금 저장하면 extensionSettings의 구버전 데이터가 저장됩니다.');
-            } else if (!isRefSame && isContentSame) {
-                console.warn('⚠️ [주의] 데이터 내용은 같지만 참조가 끊어져 있습니다. 추후 동기화 문제가 발생할 수 있습니다.');
-            }
-        }
-        console.groupEnd();
-        // --- [디버깅 로그 끝] ---
-		
-		*/
-		
 		const selectedId = $('#llm_preset_select').val();
 		if (!selectedId) {
 			toastr.warning('업데이트할 프리셋을 선택하세요.');
@@ -6154,7 +4424,7 @@ class PresetManager {
 		}
 
 		// 즉시 스냅샷
-		const settingsSnapshot = simpleDeepClone(extensionSettings);
+		const settingsSnapshot = simpleDeepClone(modelSettings(extensionSettings));
 		const customPromptsSnapshot = simpleDeepClone(
 			promptManager?.customPrompts || extensionSettings.customPrompts || []
 		);
@@ -6170,9 +4440,6 @@ class PresetManager {
 			return;
 		}
 
-		// 재귀 방지
-		if (settingsSnapshot.presets) delete settingsSnapshot.presets;
-		if (settingsSnapshot.customPrompts) delete settingsSnapshot.customPrompts;
 
 		// 미리 찍어둔 스냅샷 사용
 		preset.version = 2;
@@ -6224,7 +4491,12 @@ class PresetManager {
             version: 1,
             exportDate: new Date().toISOString(),
             customPrompts: extensionSettings.customPrompts || [],
-            presets: this.presets
+            presets: this.presets.map(p => {
+                const settings = simpleDeepClone(modelSettings(p.settings));
+                delete settings.reverse_proxy_password;
+                if (settings.input_override) delete settings.input_override.reverse_proxy_password;
+                return { ...p, settings };
+            })
         };
 
         const jsonStr = JSON.stringify(exportData, null, 2);
@@ -6290,7 +4562,6 @@ class PresetManager {
         }
     }
 }
-
 
 // ============================================================================
 // [신규 기능] 문단 원문 조회 말풍선 (Paragraph Origin Lookup)
@@ -6461,47 +4732,7 @@ class PresetManager {
     }, true);
 
     // ---------- 매칭 ----------
-    // 1단계(정밀): 같이보기 모드에서 DOM 형제 쌍에서 직접 추출
-    function plLookupFromDom(target) {
-        // (a) details 기반 (folded / original_first)
-        const details = target.closest('details.llm-translator-details');
-        if (details) {
-            const pressedOrig = !!target.closest('.original_text');
-            const counterpart = details.querySelector(pressedOrig ? '.translated_text' : '.original_text');
-            if (counterpart && plNormalize(counterpart.innerText)) {
-                return {
-                    text: counterpart.innerText,
-                    label: (pressedOrig ? '번역문' : '원문') + ' · 정밀',
-                };
-            }
-            return null;
-        }
-
-        // (b) unfolded 모드: span 쌍이 형제로 존재
-        const span = target.closest('span.translated_text.mode-unfolded, span.original_text.mode-unfolded');
-        if (span) {
-            const pressedOrig = span.classList.contains('original_text');
-            const counterClass = pressedOrig ? 'original_text' : 'translated_text';
-            const targetClass = pressedOrig ? 'translated_text' : 'original_text';
-            // 앞뒤 형제 중 가까운 짝 탐색 (br 건너뜀)
-            let sib = pressedOrig ? span.previousElementSibling : span.nextElementSibling;
-            let hops = 0;
-            while (sib && hops < 4) {
-                if (sib.matches && sib.matches('span.' + targetClass)) {
-                    return {
-                        text: sib.innerText,
-                        label: (pressedOrig ? '번역문' : '원문') + ' · 정밀',
-                    };
-                }
-                if (sib.matches && sib.matches('span.' + counterClass)) break; // 다음 쌍으로 넘어감 → 실패
-                sib = pressedOrig ? sib.previousElementSibling : sib.nextElementSibling;
-                hops++;
-            }
-        }
-        return null;
-    }
-
-    // 2단계(앵커 정렬 매칭): 번역문만 보기 모드 등 — 문단 단위 앵커 기반 정렬
+    // 문단 단위 앵커 기반 정렬
     // - DOM 문단 인덱스를 사용 (라인이 아닌 문단 단위)
     // - 태그 시그니처를 앵커로 잡아 LLM이 문단을 합치거나 쪼개도 견고하게 정렬
     // - 매칭 결과를 캐시하여 화살표 네비게이션에서 재사용
@@ -6518,9 +4749,9 @@ class PresetManager {
         let translation = null;
         let sourceTag = '';
         const storedKey = extra.original_text_for_translation;
-        if (storedKey) translation = await getTranslationFromDB(storedKey);
+        if (storedKey) translation = await getTranslationFromDB(messageKey(storedKey, message));
         if (!translation && (!storedKey || storedKey !== originalText)) {
-            translation = await getTranslationFromDB(originalText);
+            translation = await getTranslationFromDB(messageKey(originalText, message));
         }
         if (!translation && extra.display_text) {
             translation = plExtractTranslationFromDisplayText(extra.display_text);
@@ -6705,7 +4936,6 @@ class PresetManager {
         return kinds.join(',');
     }
 
-
     // display_text에서 순수 번역 텍스트 추출
     // - 표시 모드 'disabled'였다면 display_text가 곧 번역문(평문)
     // - 같이보기 모드였다면 details/span 마크업이 섞여 있으므로 .translated_text만 수집
@@ -6740,14 +4970,6 @@ class PresetManager {
 
             plLastMatch = null; // 새 조회 시 네비게이션 캐시 초기화
 
-            // 1단계: DOM 정밀 매칭
-            const domResult = plLookupFromDom(target);
-            if (domResult) {
-                plShowBubble(domResult.text, domResult.label, x, y);
-                return;
-            }
-
-            // 2단계: 데이터 기반 라인 매칭
             const dataResult = await plLookupFromData(target, mesEl);
             if (!dataResult || dataResult.noData) {
                 if (window.toastr) toastr.info('이 메시지의 번역 데이터가 없습니다.');

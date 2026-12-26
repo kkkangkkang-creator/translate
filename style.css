@@ -1,3 +1,183 @@
+/* Host theme, scoped to the extension drawer */
+#llt-panel .llt-content {
+    --llt-line: var(--SmartThemeBorderColor, #8887);
+    --llt-wash: rgba(128,128,128,.09);
+    --llt-ink: var(--SmartThemeBodyColor, inherit);
+    --llt-active: rgba(94,166,167,.26);
+    container: llt / inline-size;
+    width: 100%;
+    padding-block: 8px 12px;
+    color: var(--llt-ink);
+    overflow-wrap: anywhere;
+    line-height: 1.5;
+}
+#llt-panel .llt-content * { box-sizing: border-box; min-width: 0; }
+#llt-panel [hidden] { display: none !important; }
+#llt-panel .llt-tabs {
+    display: grid;
+    grid-template-columns: 1fr 1.45fr 1.1fr 1fr;
+    padding: 4px;
+    background: var(--llt-wash);
+    border-radius: 12px;
+    gap: 2px;
+}
+#llt-panel .llt-tabs button {
+    font: inherit;
+    font-size: .94em;
+    border: 1px solid transparent;
+    border-radius: 9px;
+    color: inherit;
+    background: transparent;
+    min-height: 40px;
+    cursor: pointer;
+    padding: 4px 2px;
+    word-break: keep-all;
+}
+#llt-panel .llt-tabs [aria-pressed="true"] {
+    background: var(--llt-active);
+    border-color: currentColor;
+    font-weight: 700;
+}
+#llt-panel #llt-scope {
+    font-size: .875em;
+    margin: 10px 4px;
+    overflow-wrap: anywhere;
+    opacity: .88;
+}
+#llt-panel section,
+#llt-panel .llt-body,
+#llt-panel .llt-fields,
+#llt-panel div.llt-group,
+#llt-panel [data-rows] { display: grid; gap: 8px; grid-template-columns: minmax(0,1fr); }
+#llt-panel section { gap: 12px; }
+#llt-panel .llt-group {
+    border: 1px solid var(--llt-line);
+    border-radius: 12px;
+    padding: 12px;
+    margin: 0;
+    background: var(--llt-wash);
+    min-inline-size: 0;
+}
+#llt-panel .llt-group:disabled { opacity: .62; }
+#llt-panel .llt-group.llt-off { background: transparent; border-style: dashed; }
+#llt-panel .llt-group.llt-off strong { font-weight: 400; }
+#llt-panel details.llt-group { padding: 0; }
+#llt-panel .llt-body { padding: 0 12px 12px; }
+#llt-panel summary { cursor: pointer; padding: 12px; font-weight: 600; }
+#llt-panel .llt-heading, #llt-panel .llt-content label, #llt-panel .llt-content .flex-container {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+    margin: 0;
+}
+#llt-panel .llt-heading { justify-content: space-between; }
+#llt-panel .llt-content label { min-height: 28px; }
+#llt-panel .llt-heading label, #llt-panel label.flex-container { cursor: pointer; min-height: 38px; }
+#llt-panel small, #llt-panel output { font-size: .875em; line-height: 1.5; }
+#llt-panel output { text-align: right; flex: 0 1 auto; max-width: 45%; }
+#llt-panel .llt-content :is(input:not([type=checkbox]),select,textarea),
+.llt-editor textarea {
+    font: inherit;
+    width: 100%;
+    max-width: 100%;
+    margin: 0;
+    padding: 7px 9px;
+    border-radius: 7px;
+    min-height: 38px;
+    color: inherit;
+}
+#llt-panel .llt-content :is(select,textarea,input.text_pole) {
+    border: 1px solid var(--llt-line);
+    border-color: color-mix(in srgb, currentColor 52%, transparent);
+}
+#llt-panel .llt-content :is(select,textarea,input.text_pole):not(:last-child) { margin-block-end: 4px; }
+#llt-panel .llt-content textarea { resize: vertical; line-height: 1.55; field-sizing: fixed; }
+#llt-panel .llt-content #llm_prompt_editor { min-height: 12em; }
+#llt-panel .llt-content input[type=checkbox] { flex: 0 0 auto; margin: 0; width: 18px; height: 18px; cursor: pointer; }
+#llt-panel .llt-content input[role=switch] {
+    color: inherit;
+    appearance: none;
+    -webkit-appearance: none;
+    display: inline-flex;
+    align-items: center;
+    width: 36px;
+    height: 22px;
+    padding: 3px;
+    background: transparent;
+    border: 1px solid currentColor;
+    border-radius: 20px;
+    box-shadow: none;
+    filter: none;
+}
+#llt-panel .llt-content input[role=switch]::before {
+    content: "";
+    width: 14px;
+    height: 14px;
+    transform: none;
+    background: currentColor;
+    border-radius: 50%;
+    box-shadow: none;
+}
+#llt-panel .llt-content input[role=switch]::after { content: none; }
+#llt-panel .llt-content input[role=switch]:checked { background: var(--llt-active); justify-content: flex-end; }
+#llt-panel .llt-content .menu_button {
+    display: inline-flex;
+    justify-content: center;
+    align-items: center;
+    gap: 6px;
+    margin: 0;
+    padding: 6px 9px;
+    min-height: 38px;
+    min-width: 38px;
+    width: auto;
+    max-width: 100%;
+    font-size: .92em;
+    line-height: 1.35;
+    border-radius: 8px;
+    white-space: normal;
+    cursor: pointer;
+    color: inherit;
+}
+#llt-panel .llt-content .menu_button:not(.fa-solid) { font-family: inherit; }
+#llt-panel .llt-content :is(.menu_button, .llt-tabs button):hover { background-color: var(--llt-active); }
+#llt-panel .llt-content :is(button, input, textarea, select, summary):focus-visible,
+.llt-editor textarea:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+#llt-panel .llt-content :is(.llt-preset,.llt-term-row,.password-container,.preset-controls,.prompt-select-container,.range-block) {
+    display: grid;
+    align-items: center;
+    gap: 6px;
+    grid-template-columns: minmax(0,1fr) auto;
+}
+#llt-panel .llt-content .llt-preset { grid-template-columns: minmax(0,1fr) auto auto; }
+#llt-panel .llt-content .llt-term-row { grid-template-columns: 1fr auto 1fr auto; }
+#llt-panel .llt-content :is(.prompt-select-container,.preset-controls) { grid-template-columns: minmax(0,1fr) repeat(3,auto); }
+#llt-panel .llt-content :is(.llt-preset,.llt-term-row,.password-container,.preset-controls,.prompt-select-container) > :is(select,input) { margin: 0; }
+#llt-panel .llt-content input[type=number] { max-width: 6em; }
+#llt-panel .llt-content input[type=range] { padding: 0; }
+#llt-panel .llt-content .parameter-row { display: grid; gap: 8px; }
+#llt-panel .llt-content .parameterbox { display: grid; grid-template-columns: 1fr 6em; width: 100%; }
+#llt-panel .parameterbox small { grid-column: 1 / -1; }
+#llt-panel .translation-backup-buttons { display: flex; flex-wrap: wrap; gap: 8px; }
+#llt-panel .llt-content [data-rows]:empty { display: none; }
+#llt-panel .llt-content [data-add] { width: 100%; }
+.llt-editor { width: 100%; max-height: 72vh; max-height: 72dvh; }
+.llt-editor textarea.text_pole { width: 100%; height: 68vh; height: 68dvh; resize: none; }
+@media (pointer: coarse) {
+    #llt-panel .llt-content :is(button.menu_button,label.flex-container,select,.llt-tabs button,input.text_pole,.llt-heading label) { min-height: 44px; }
+    #llt-panel .llt-content button.menu_button { min-width: 44px; }
+}
+@container llt (min-width: 28rem) {
+    #llt-panel .llt-content .parameter-row { grid-template-columns: repeat(2, minmax(0,1fr)); }
+}
+@container llt (max-width: 20rem) {
+    #llt-panel .llt-content :is(.prompt-select-container,.preset-controls) { grid-template-columns: repeat(3,minmax(0,1fr)); }
+    #llt-panel :is(.prompt-select-container,.preset-controls) select { grid-column: 1 / -1; }
+    #llt-panel .llt-tabs { grid-template-columns: repeat(2, 1fr); }
+    #llt-panel .llt-content .llt-term-row { grid-template-columns: minmax(0,1fr) auto; }
+    #llt-panel .llt-term-row > span { display: none; }
+    #llt-panel .llt-term-row input { grid-column: 1; }
+    #llt-panel .llt-term-row button { grid-area: 1 / 2 / 3; }
+}
 /* 번역 수정창 */
 .translation_edit_buttons {
     display: flex;
@@ -24,278 +204,6 @@
 .mes.translation-editing .swipe_left {
     display: none  !important;
 }
-
-/* 메세지 액션 아이콘 줄바꿈 */
-.extraMesButtons.visible,
-body.expandMessageActions .mes .mes_buttons .extraMesButtons {
-    display: flex;
-    flex-wrap: wrap;
-} 
-
-/* 파라미터 설정 섹션 */
-.parameter-settings {
-    margin-top: 10px;
-}
-
-.parameter-group {
-    display: none;
-    margin-top: 10px;
-}
-
-.parameter-row {
-    display: flex;
-    justify-content: space-between;
-    margin-bottom: 10px;
-    gap: 10px;
-}
-
-.parameter-item {
-    flex: 1;
-    max-width: 48%;
-}
-
-.parameter-item small {
-    display: block;
-    margin-bottom: 5px;
-}
-
-.parameter-row {
-    display: flex;
-    gap: 5px;
-    width: 100%;
-}
-
-.parameter-row .parameterbox {
-    flex: 1;
-    width: 50%;
-}
-
-.parameter-row .neo-range-slider,
-.parameter-row .neo-range-input {
-    width: 100%;
-}
-
-.parameterbox small {
-    text-align: center;
-    display: block;
-    width: 100%;
-}
-
-.parameterbox {
-    align-items: center;
-}
-
-.flexFlowColumn {
-    flex-flow: column;
-}
-.gap0 {
-    gap: 0 !important;
-}
-
-/* 리버스 프록시 */
-.password-container {
-    display: flex;
-    width: 100%;
-}
-
-.password-container .text_pole {
-    flex: 1;
-    margin-right: 5px;
-}
-
-/* 번역 삭제 */
-.translation_settings .menu_button {
-    width: fit-content;
-    display: flex;
-    gap: 10px;
-    flex-direction: row;
-}
-
-
-
-
-
-
-
-
-/* LLM 번역기 확장 기능: details 기본 화살표 숨기기 (SillyTavern 적용 후) */
-.custom-llm-translator-details > summary.custom-llm-translator-summary {
-  list-style: none; /* 대부분의 브라우저용 */
-  -webkit-appearance: none; /* Safari 등 Webkit 추가 처리 */
-  appearance: none; /* 표준 */
-}
-
-/* Webkit 기반 브라우저 (Chrome, Safari, Edge)용 가상 선택자 */
-.custom-llm-translator-details > summary.custom-llm-translator-summary::-webkit-details-marker {
-  display: none;
-}
-
-/* Firefox 및 표준 가상 선택자 */
-.custom-llm-translator-details > summary.custom-llm-translator-summary::marker {
-  display: none;
-}
-
-/* 클릭 가능한 커서 추가 */
-.custom-llm-translator-summary {
-  cursor: pointer;
-  /* 기본 display 속성 유지 또는 필요시 block/inline-block 설정 */
-  display: block; /* summary 기본 동작 유지 */
-}
-
-
-
-/* llm-translator/style.css */
-/* 명시성으로 유저커스텀css 제어 ex: 	#chat .mes .custom-mode-folded .custom-original_text  로 덮어쓰기 가능*/
-.custom-mode-folded .custom-original_text {
-  display: inline-block;
-  vertical-align: top; /* inline-block 요소 정렬 */
-  margin-bottom: 10px; /* 예시: 블록 간 최소 간격 */
-  /* 여기에 다른 '최소한의 조정' 스타일 추가 */
-}
-
-/*	덮어쓰기용: #chat .mes .custom-original_text.custom-mode-unfolded {	*/
-.custom-mode-unfolded.custom-original_text {
-  display: inline-block;
-  vertical-align: top; /* inline-block 요소 정렬 */
-  margin-bottom: 1px; /* 예시: 블록 간 최소 간격 */
-  /* 여기에 다른 '최소한의 조정' 스타일 추가 */
-}
-
-
-.prompt-editor-button {
-    cursor: pointer;
-    padding: 5px;
-    color: var(--text-color);
-    transition: color 0.3s ease;
-}
-
-.prompt-editor-button:hover {
-    color: var(--accent-color);
-}
-
-.gap5 {
-    gap: 5px;
-}
-
-/* 프롬프트 레이블 여백 */
-#llm_prompt_editor_label,
-label[for="llm_rule_prompt"] {
-    display: block;
-    margin: 15px 0;
-}
-
-/* 아이콘 수직 정렬 */
-.prompt-editor-button,
-.rule-prompt-editor-button,
-.char-rule-prompt-editor-button,
-.fa-info-circle {
-    display: inline-flex;
-    align-items: center;
-    height: 20px;
-}
-
-.flex-container.align-items-center {
-    align-items: center;
-    min-height: 20px;
-}
-
-.prompt-select-container {
-    display: flex;
-    gap: 5px;
-    align-items: center;
-    margin-bottom: 10px;
-}
-
-.prompt-select-container select {
-    flex: 1;
-}
-
-.small-button {
-    padding: 2px 8px;
-    font-size: 14px;
-    min-width: 30px;
-    height: 30px;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    background: var(--background-secondary);
-    border: 1px solid var(--border-color);
-    border-radius: 4px;
-    color: var(--text-color);
-    cursor: pointer;
-}
-
-.small-button:hover {
-    background: var(--background-tertiary);
-}
-
-/* 프롬프트 추가 폼 스타일 */
-.prompt-add-dialog {
-    padding: 15px;
-}
-
-.prompt-form {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    text-align: center;
-    gap: 10px;
-}
-
-.prompt-title {
-    font-size: 1.1em;
-    color: var(--text-color);
-    margin-bottom: 5px;
-}
-
-.prompt-form-group {
-    width: 100%;
-    margin: 0;
-}
-
-.prompt-form-group input.wide {
-    width: 100%;
-    background: var(--background-primary, #1a1a1a);
-    border: 1px solid var(--border-color);
-    color: var(--text-color);
-    padding: 8px 12px;
-    border-radius: 4px;
-    box-shadow: inset 0 2px 4px rgba(0, 0, 0, 0.4);
-    text-align: center;
-    min-height: 36px;
-}
-
-/* SillyTavern 팝업 버튼 스타일 재정의 */
-.prompt-add-dialog ~ .popup_footer .menu_button {
-    min-width: 60px;
-    white-space: nowrap;
-    padding: 5px 15px;
-    margin: 0;
-}
-
-.prompt-form-group input::placeholder {
-    color: var(--text-color-secondary, #888888);
-    opacity: 0.7;
-}
-
-/* 프리셋 관리 */
-.preset-manager-container {
-    display: flex;
-    flex-direction: column;
-    gap: 5px;
-    margin-bottom: 10px;
-}
-
-.preset-controls {
-    display: flex;
-    gap: 5px;
-    align-items: center;
-}
-
-.preset-controls select {
-    flex: 1;
-}
-
 /* ============================================================
    [신규] 문단 원문 조회 말풍선 (Paragraph Origin Lookup)
    ============================================================ */
@@ -392,3 +300,18 @@ body.llm-pl-doubletap #chat .mes_text {
     opacity: 0.3;
     cursor: default;
 }
+#llt-panel .llt-heading label { flex: 1; }
+#llt-panel .llt-content .llt-heading label strong { word-break: keep-all; }
+#llt-panel .llt-content .llt-group.llt-off input[role=switch] { opacity: .7; }
+#llt-panel .llt-content input[role=switch]:checked { background-color: #30736f; color: white; border-color: #569c96; }
+#llt-panel .llt-content textarea::placeholder,
+#llt-panel .llt-content input::placeholder { color: inherit; opacity: .75; }
+#llt-panel .llt-content select { text-overflow: ellipsis; }
+#llt-panel .llt-content :is(.llt-heading, .flex-container) { flex-wrap: wrap; }
+#llt-panel .llt-heading button { flex-shrink: 0; }
+#llt-panel .llt-content :is(.llt-preset, .llt-term-row, .prompt-select-container, .preset-controls) > :is(select, input):not(:last-child) { margin: 0; }
+#llt-panel .llt-content button.menu_button { color: inherit; }
+#llt-panel .llt-content label.flex-container, #llt-panel .llt-heading label { column-gap: 0; }
+#llt-panel .llt-content label input[type=checkbox] { margin-inline-end: 8px; }
+#llt-panel .llt-content button:disabled { opacity: .5; cursor: default; }
+#llt-panel .llt-content .llt-heading label strong { overflow-wrap: anywhere; }
