@@ -245,6 +245,17 @@ const defaultSettings = {
 
 // 기본 설정 로드, UI 초기화
 // 기본 설정 로드, UI 초기화
+function updateSettingsSummary() {
+    const model = $('#llm_model').val();
+    const direct = model === 'custom' ? $('#llm_custom_model').val().trim() : model;
+    const label = $('#llm_connection_mode').val() === 'profile'
+        ? $('#llm_connection_profile option:selected').text() || '프로필 선택'
+        : direct || '모델 선택';
+    $('#llt-model-summary').text(label).attr('title', label);
+    $('#llt-lookup-options').prop('hidden', !$('#llm_pl_enabled').prop('checked'));
+    $('#llt-retry-options').prop('hidden', !$('#llm_auto_retry_enabled').prop('checked'));
+}
+
 function loadSettings() {
     const updateProxy = () => $('#llt-panel .llt-proxy').toggle($('#llm_use_reverse_proxy').prop('checked'));
     // 1. 기본 설정(Top-level) 불러오기
@@ -359,6 +370,7 @@ function loadSettings() {
     $('#llm_pl_trigger').val(extensionSettings.paragraph_lookup_trigger || 'longpress');
     $('#llm_pl_font_size').val(extensionSettings.paragraph_lookup_font_size || 14);
 
+    updateSettingsSummary();
     refreshPreferences?.();
     updateButtonVisibility();
 
@@ -369,7 +381,7 @@ function loadSettings() {
     // 프롬프트 선택 상태 복원
     if (promptManager) {
         const savedPromptId = extensionSettings.selected_translation_prompt_id;
-        const promptSelect = document.getElementById('prompt_select');
+        const promptSelect = document.getElementById('llt_prompt_select');
 
         if (savedPromptId && promptSelect) {
             promptSelect.value = savedPromptId;
@@ -1002,7 +1014,7 @@ async function callLLMAPIViaProfile(fullPrompt, profileId, signal) {
     if (extensionSettings.llm_prefill_toggle) {
         let prefillContent = extensionSettings.llm_prefill_content || 'Understood. Here is my response:';
         const editorElement = document.getElementById('llm_prompt_editor');
-        const selectElement = document.getElementById('prompt_select');
+        const selectElement = document.getElementById('llt_prompt_select');
         if (editorElement && selectElement && selectElement.value === 'llm_prefill_content') {
             const currentEditorValue = editorElement.value;
             if (currentEditorValue && currentEditorValue.trim() !== '') {
@@ -1192,7 +1204,7 @@ async function callLLMAPIOnce(fullPrompt, isInput = false, signal = null) {
         // 프리필도 텍스트필드 값 실시간 반영
         let prefillContent = extensionSettings.llm_prefill_content || 'Understood. Here is my response:';
         const editorElement = document.getElementById('llm_prompt_editor');
-        const selectElement = document.getElementById('prompt_select');
+        const selectElement = document.getElementById('llt_prompt_select');
         if (editorElement && selectElement && selectElement.value === 'llm_prefill_content') {
             const currentEditorValue = editorElement.value;
             if (currentEditorValue && currentEditorValue.trim() !== '') {
@@ -1414,7 +1426,7 @@ async function translate(text, options = {}) {
         // 채팅 번역 프롬프트인 경우, 텍스트필드의 현재 값을 실시간 반영
         if (prompt === extensionSettings.llm_prompt_chat) {
             const editorElement = document.getElementById('llm_prompt_editor');
-            const selectElement = document.getElementById('prompt_select');
+            const selectElement = document.getElementById('llt_prompt_select');
 
             // 텍스트필드의 현재 값을 사용 (저장하지 않아도 번역에 반영됨)
             if (editorElement && selectElement) {
@@ -1599,7 +1611,7 @@ async function retranslateMessage(messageId, promptType, forceRetranslate = fals
 
             // 텍스트필드의 현재 값을 실시간 반영
             const editorElement = document.getElementById('llm_prompt_editor');
-            const selectElement = document.getElementById('prompt_select');
+            const selectElement = document.getElementById('llt_prompt_select');
             if (editorElement && selectElement && selectElement.value === promptKey) {
                 const currentEditorValue = editorElement.value;
                 prompt = (currentEditorValue && currentEditorValue.trim() !== '')
@@ -1615,7 +1627,7 @@ async function retranslateMessage(messageId, promptType, forceRetranslate = fals
 
             // 채팅 번역 프롬프트도 텍스트필드 값 실시간 반영
             const editorElement = document.getElementById('llm_prompt_editor');
-            const selectElement = document.getElementById('prompt_select');
+            const selectElement = document.getElementById('llt_prompt_select');
             if (editorElement && selectElement && selectElement.value === 'llm_prompt_chat') {
                 const currentEditorValue = editorElement.value;
                 prompt = (currentEditorValue && currentEditorValue.trim() !== '')
@@ -2120,7 +2132,7 @@ async function onTranslateInputMessageClick() {
         // 입력 번역 프롬프트도 텍스트필드 값 실시간 반영
         let inputPrompt = extensionSettings.llm_prompt_input;
         const editorElement = document.getElementById('llm_prompt_editor');
-        const selectElement = document.getElementById('prompt_select');
+        const selectElement = document.getElementById('llt_prompt_select');
         if (editorElement && selectElement && selectElement.value === 'llm_prompt_input') {
             const currentEditorValue = editorElement.value;
             if (currentEditorValue && currentEditorValue.trim() !== '') {
@@ -2456,7 +2468,10 @@ jQuery(async () => {
             return;
         }
         const wand = $('#translate_wand_container').first();
-        (wand.length ? wand : $('#extensionsMenu')).append(buttonHtml);
+        const menu = $('#extensionsMenu').first();
+        (wand.length ? wand : menu).append(buttonHtml);
+        // Some hosts hide the built-in translation submenu when its provider is off.
+        if (menu.length && wand.length) $('#llt-quick-settings').appendTo(menu);
         const container = $('#translation_container').first();
         (container.length ? container : $('#extensions_settings')).append(html);
         $('<link>', { rel: 'stylesheet', href: `${extensionFolderPath}/style.css?v=${timestamp}` }).appendTo('head');
@@ -2704,83 +2719,54 @@ async function handleMessageEdit(messageId) {
 // 이벤트 핸들러 등록 함수
 function initializeEventHandlers() {
 
-    // 새로운 클릭 리스너 추가 (SillyTavern 방식 적용)
-    $(document).off('click', '#llt-panel .prompt-editor-button').on('click', '#llt-panel .prompt-editor-button', async function () {
-        // 1. data-for 속성에서 원본 textarea ID 가져오기
-        const originalTextareaId = $(this).data('for'); // 'llm_prompt_chat', 'llm_prompt_input' 등
-        const originalTextarea = $(`#${originalTextareaId}`); // jQuery 객체
+    const panel = $('#llt-panel');
+    panel.on('change', '#llt-connection select, #llm_pl_enabled, #llm_auto_retry_enabled', updateSettingsSummary);
+    panel.on('input', '#llm_custom_model', updateSettingsSummary);
+    panel.find('i.fa-info-circle[title]').each(function () {
+        const hint = this.title;
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'llt-help';
+        button.setAttribute('aria-label', '도움말');
+        button.title = hint;
+        button.textContent = '?';
+        button.onclick = async () => {
+            const body = document.createElement('div');
+            body.className = 'llt-help-body';
+            body.textContent = hint;
+            await callGenericPopup(body, POPUP_TYPE.TEXT, '', { okButton: '닫기' });
+            button.focus({ preventScroll: true });
+        };
+        // Keep the help control outside a label so it cannot toggle the setting.
+        const label = this.closest('label');
+        if (label) {
+            const row = document.createElement('div');
+            row.className = 'llt-help-row';
+            label.replaceWith(row);
+            row.append(label, button);
+            this.remove();
+        } else this.replaceWith(button);
+    });
 
-        // 원본 textarea를 찾았는지 확인
-        if (!originalTextarea.length) {
-            console.error(`[LLM Translator] Could not find original textarea with id: ${originalTextareaId}`);
-            toastr.error('편집할 원본 텍스트 영역을 찾을 수 없습니다.');
-            return;
-        }
-
-        // 2. callGenericPopup에 전달할 요소들 동적 생성
+    panel.find('.prompt-editor-button').on('click', async function () {
+        const source = document.getElementById(this.dataset.for);
+        const selected = document.getElementById('llt_prompt_select').value;
         const wrapper = document.createElement('div');
-        // SillyTavern과 유사한 스타일링 적용 (필요시 클래스 추가)
-        wrapper.classList.add('height100p', 'wide100p', 'flex-container', 'flexFlowColumn');
-
-        const popupTextarea = document.createElement('textarea');
-        popupTextarea.dataset.for = originalTextareaId; // 참조용으로 추가 (선택 사항)
-        popupTextarea.value = originalTextarea.val(); // 원본 내용 복사
-        // SillyTavern과 유사한 스타일링 적용 + LLM Translator 필요 스타일
-        popupTextarea.classList.add('height100p', 'wide100p'); // 기본 크기
-        // popupTextarea.classList.add('maximized_textarea'); // ST 클래스 (필요 여부 확인)
-        // 원본에 monospace 클래스가 있다면 복사 (LLM Translator에 해당 클래스가 있다면)
-        // if (originalTextarea.hasClass('monospace')) { popupTextarea.classList.add('monospace'); }
-
-        // 3. 새 textarea 변경 시 원본 textarea 실시간 업데이트
-        popupTextarea.addEventListener('input', function () {
-            // 원본 textarea 값 변경 및 input 이벤트 트리거 (SillyTavern 방식)
-            originalTextarea.val(popupTextarea.value).trigger('input');
-            // LLM Translator의 설정 저장 로직도 트리거해야 할 수 있음 (확인 필요)
-            // 예: saveSettingsDebounced(); 또는 해당 설정 값 직접 업데이트
-            if (originalTextareaId === 'llm_prompt_editor') {
-                // 통합 프롬프트 편집기의 경우 현재 선택된 프롬프트에 저장
-                const selectorElement = $('#prompt_select');
-                if (selectorElement.length > 0) {
-                    const selectedPromptKey = selectorElement.val();
-                    if (selectedPromptKey) {
-                        // 커스텀 프롬프트 확인
-                        const customPrompt = promptManager.customPrompts.find(p => p.id === selectedPromptKey);
-                        if (customPrompt) {
-                            customPrompt.content = popupTextarea.value;
-                            // [수정] 없는 함수(saveToLocalStorage) 호출로 커스텀 프롬프트 저장이 실패하던 문제
-                            promptManager.saveToSettings();
-                            if (extensionSettings.selected_translation_prompt_id === customPrompt.id) {
-                                extensionSettings.selected_translation_prompt = popupTextarea.value;
-                            }
-                        } else {
-                            // 기본 프롬프트
-                            extensionSettings[selectedPromptKey] = popupTextarea.value;
-                            $(`#${selectedPromptKey}`).val(popupTextarea.value);
-                        }
-                    }
-                }
-            }
-            saveSettingsDebounced(); // 디바운스 저장 호출
-        });
-
-        wrapper.appendChild(popupTextarea);
-
-        // 4. SillyTavern의 callGenericPopup 호출!
+        wrapper.className = 'llt-editor';
+        const editor = document.createElement('textarea');
+        editor.className = 'text_pole';
+        editor.setAttribute('aria-label', this.title);
+        editor.value = source.value;
+        editor.oninput = () => {
+            if (selected !== document.getElementById('llt_prompt_select').value) return;
+            source.value = editor.value;
+            source.dispatchEvent(new Event('input', { bubbles: true }));
+        };
+        wrapper.append(editor);
         try {
-            // POPUP_TYPE.TEXT 는 SillyTavern 전역 스코프에 정의되어 있어야 함
-            if (typeof callGenericPopup === 'function' && POPUP_TYPE.TEXT != null) {
-                // 제목 가져오기 (선택 사항, 버튼의 title 속성 등 활용)
-                const popupTitle = $(this).attr('title') || '프롬프트 편집'; // 버튼의 title 사용
-                await callGenericPopup(wrapper, POPUP_TYPE.TEXT, popupTitle, { wide: true, large: true });
-                // 팝업이 닫힌 후 포커스를 원래 버튼이나 다른 곳으로 이동시킬 수 있음 (선택적)
-                $(this).focus();
-            } else {
-                console.error('[LLM Translator] callGenericPopup or POPUP_TYPE.TEXT is not available.');
-                toastr.error('SillyTavern의 팝업 기능을 사용할 수 없습니다.');
-            }
-        } catch (error) {
-            console.error('[LLM Translator] Error calling callGenericPopup:', error);
-            toastr.error('팝업을 여는 중 오류가 발생했습니다.');
+            await callGenericPopup(wrapper, POPUP_TYPE.TEXT, '', { wide: true, large: true, okButton: '닫기' });
+        } finally {
+            this.focus({ preventScroll: true });
         }
     });
 
@@ -3962,17 +3948,17 @@ class PromptManager {
 
     initializeEventListeners() {
         // 프롬프트 추가/삭제 버튼 이벤트 리스너
-        $(document).off('click', '#addPromptBtn').on('click', '#addPromptBtn', () => {
+        $(document).off('click', '#llt_addPromptBtn').on('click', '#llt_addPromptBtn', () => {
             this.showAddPromptDialog();
         });
 
-        $(document).off('click', '#deletePromptBtn').on('click', '#deletePromptBtn', () => {
+        $(document).off('click', '#llt_deletePromptBtn').on('click', '#llt_deletePromptBtn', () => {
             this.deleteSelectedPrompt();
         });
 
         // 프롬프트 선택 이벤트 리스너 (번역용 + 편집기 로드)
-        $(document).off('change', '#prompt_select').on('change', '#prompt_select', () => {
-            const promptSelect = document.getElementById('prompt_select');
+        $(document).off('change', '#llt_prompt_select').on('change', '#llt_prompt_select', () => {
+            const promptSelect = document.getElementById('llt_prompt_select');
             const selectedId = promptSelect.value;
 
             // 편집기에 선택된 프롬프트 로드
@@ -3993,15 +3979,12 @@ class PromptManager {
             saveSettingsDebounced();
         });
 
-        // 프롬프트 저장 버튼 이벤트 리스너
-        $(document).off('click', '#prompt_save_button').on('click', '#prompt_save_button', () => {
-            this.saveCurrentPrompt();
-        });
+        document.getElementById('llm_prompt_editor').oninput = () => this.saveCurrentPrompt();
     }
 
     updatePromptDropdown() {
         // 통합 프롬프트 선택 드롭다운 업데이트
-        const promptSelect = document.getElementById('prompt_select');
+        const promptSelect = document.getElementById('llt_prompt_select');
         if (!promptSelect) return;
 
         // 현재 선택된 값 저장
@@ -4061,7 +4044,7 @@ class PromptManager {
     }
 
     loadPromptToEditor() {
-        const promptSelect = document.getElementById('prompt_select');
+        const promptSelect = document.getElementById('llt_prompt_select');
         const promptEditor = document.getElementById('llm_prompt_editor');
 
         if (!promptSelect || !promptEditor) return;
@@ -4070,6 +4053,7 @@ class PromptManager {
 
         // 커스텀 프롬프트인 경우
         const customPrompt = this.customPrompts.find(p => p.id === selectedValue);
+        document.getElementById('llt_deletePromptBtn').disabled = !customPrompt?.isCustom;
         if (customPrompt) {
             promptEditor.value = customPrompt.content;
         } else {
@@ -4102,11 +4086,12 @@ class PromptManager {
         this.customPrompts.push(newPrompt);
         this.saveToSettings();
         this.updatePromptDropdown();
+        $('#llt_prompt_select').val(newPrompt.id).trigger('change');
         toastr.success('새 프롬프트가 추가되었습니다.');
     }
 
     deleteSelectedPrompt() {
-        const promptSelect = document.getElementById('prompt_select');
+        const promptSelect = document.getElementById('llt_prompt_select');
         const selectedPrompt = this.customPrompts.find(p => p.id === promptSelect.value);
 
         if (!selectedPrompt || !selectedPrompt.isCustom) {
@@ -4148,37 +4133,20 @@ class PromptManager {
     }
 
     saveCurrentPrompt() {
-        const promptSelector = document.getElementById('prompt_select');
-        const promptEditor = document.getElementById('llm_prompt_editor');
-        const selectedValue = promptSelector.value;
-        const newContent = promptEditor.value.trim();
-
-        if (!newContent) {
-            toastr.error('프롬프트 내용을 입력해주세요.');
-            return;
-        }
-
-        // 커스텀 프롬프트인 경우
-        const customPrompt = this.customPrompts.find(p => p.id === selectedValue);
-        if (customPrompt) {
-            customPrompt.content = newContent;
+        const key = document.getElementById('llt_prompt_select').value;
+        const content = document.getElementById('llm_prompt_editor').value;
+        if (!content.trim()) return;
+        const custom = this.customPrompts.find(p => p.id === key);
+        if (custom) {
+            custom.content = content;
+            if (extensionSettings.selected_translation_prompt_id === key) {
+                extensionSettings.selected_translation_prompt = content;
+            }
             this.saveToSettings();
-
-            // 현재 선택된 번역 프롬프트인 경우 업데이트
-            if (extensionSettings.selected_translation_prompt_id === customPrompt.id) {
-                extensionSettings.selected_translation_prompt = newContent;
-                saveSettingsDebounced();
-            }
-
-            toastr.success(`프롬프트 "${customPrompt.title}"가 저장되었습니다.`);
-        } else {
-            // 기본 프롬프트인 경우
-            const promptKey = selectedValue;
-            if (promptKey && promptKey in extensionSettings) {
-                extensionSettings[promptKey] = newContent;
-                saveSettingsDebounced();
-                toastr.success('프롬프트가 저장되었습니다.');
-            }
+        } else if (key && Object.prototype.hasOwnProperty.call(defaultSettings, key)) {
+            extensionSettings[key] = content;
+            document.getElementById(key).value = content;
+            saveSettingsDebounced();
         }
     }
 }

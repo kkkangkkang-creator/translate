@@ -116,19 +116,65 @@ export function variantFor(settings, ctx, source) {
     return (a >>> 0).toString(36) + '-' + (b >>> 0).toString(36);
 }
 
-export function mountPreferences(root, settings, getContext, saveSettings, saveMetadata, popup, types) {
+export function mountPreferences(drawer, settings, getContext, saveSettings, saveMetadata, popup, types) {
+    const root = drawer.querySelector('#llt-personal');
     const find = selector => root.querySelector(selector);
     const tabs = [...root.querySelectorAll('[data-llt-tab]')];
-    for (const tab of tabs) {
-        tab.onclick = () => {
-            for (const item of tabs) {
-                item.setAttribute('aria-pressed', String(item === tab));
-                find('#' + item.getAttribute('aria-controls')).hidden = item !== tab;
+    const panels = tabs.map(tab => drawer.querySelector('#' + tab.getAttribute('aria-controls')));
+    function selectTab(tab) {
+        tabs.forEach((item, i) => {
+            item.setAttribute('aria-pressed', String(item === tab));
+            panels[i].hidden = item !== tab;
+        });
+    }
+    for (const tab of tabs) tab.onclick = () => selectTab(tab);
+
+    const scopeId = () => JSON.stringify([characterKey(getContext()), getContext().chatId]);
+    let current, generation = 0;
+
+    // Move the live controls so the popup and drawer never have competing IDs or drafts.
+    const wand = document.getElementById('llt-quick-settings');
+    let quickOpen = false;
+    async function openQuickSettings() {
+        if (quickOpen) return;
+        if (!characterKey(getContext())) return toastr.warning('먼저 캐릭터나 그룹을 선택해 줘.');
+        if (current !== scopeId()) refresh();
+        const previous = tabs.find(tab => tab.getAttribute('aria-pressed') === 'true');
+        const slot = document.createComment('llt-personal');
+        const wrapper = document.createElement('div');
+        wrapper.className = 'llt-settings llt-quick';
+        const heading = document.createElement('h3');
+        heading.textContent = '캐릭터·채팅 번역 설정';
+        const content = document.createElement('div');
+        content.className = 'llt-content';
+        wrapper.append(heading, content);
+        quickOpen = true;
+        try {
+            root.replaceWith(slot);
+            content.append(root);
+            selectTab(find('[aria-controls="llt-rules"]'));
+            await popup(wrapper, types.TEXT, '', { okButton: '닫기', allowVerticalScrolling: true });
+        } catch (error) {
+            console.error('[LLM Translator] Settings popup failed', error);
+            toastr.error('번역 설정을 열지 못했어. 확장 설정에서 확인해 줘.');
+        } finally {
+            slot.replaceWith(root);
+            selectTab(previous);
+            quickOpen = false;
+            const trigger = wand.getClientRects().length ? wand : document.getElementById('extensionsMenuButton');
+            trigger?.focus({ preventScroll: true });
+        }
+    }
+    if (wand) {
+        wand.onclick = openQuickSettings;
+        wand.onkeydown = event => {
+            if (event.key === 'Enter' || event.key === ' ') {
+                event.preventDefault();
+                if (!event.repeat) wand.click();
             }
         };
     }
-    const scopeId = () => JSON.stringify([characterKey(getContext()), getContext().chatId]);
-    let current, generation = 0;
+
     function valid() {
         if (current === scopeId()) return true;
         refresh();
@@ -162,7 +208,7 @@ export function mountPreferences(root, settings, getContext, saveSettings, saveM
         const toggle = panel.querySelector('input');
         const select = panel.querySelector('select');
         const { text, enabled } = state[kind];
-        panel.disabled = !state.key || (kind === 'chat' && !getContext().chatMetadata);
+        panel.disabled = !state.key || (kind === 'chat' && (!getContext().chatMetadata || !getContext().chatId));
         editor.value = text;
         toggle.checked = enabled;
         let previousName = '';
@@ -312,9 +358,11 @@ export function mountPreferences(root, settings, getContext, saveSettings, saveM
                 title.textContent = card.name.trim() || '이름 미입력';
                 toggle.setAttribute('aria-label', title.textContent + ' 말투 적용');
                 const rule = speakerRule(card);
-                const n = rule?.exceptions?.length;
+                const targets = rule?.exceptions?.map(row => row.to) || [];
+                const direction = targets.length ? '→ ' + targets[0] + (targets.length > 1 ? ' 외 ' + (targets.length - 1) + '명' : '') : '';
                 preview.textContent = !toggle.checked ? '꺼짐' : !rule ? '미완성'
-                    : [n && '예외 ' + n + '개', rule.defaultStyle].filter(Boolean).join(' · ');
+                    : [direction, rule.defaultStyle].filter(Boolean).join(' · ');
+                expand.title = [rule?.defaultStyle, ...(rule?.exceptions || []).map(row => '→ ' + row.to + ' · ' + row.style)].filter(Boolean).join('\n');
                 item.classList.toggle('llt-muted', !toggle.checked);
             }
             function update() {
@@ -402,8 +450,24 @@ export function mountPreferences(root, settings, getContext, saveSettings, saveM
         const toggle = panel.querySelector('input[type=checkbox]');
         const holder = panel.querySelector('[data-rows]');
         const count = panel.querySelector('output');
+        const search = panel.querySelector('[data-term-search]');
+        const empty = panel.querySelector('[data-no-results]');
+        search.value = '';
+        search.setAttribute('aria-label', panel.getAttribute('aria-label') + ' 검색');
         const book = state[kind];
         const rows = (book.rows || []).map(row => ({ ...row }));
+        function filter() {
+            search.hidden = rows.length < 5;
+            if (search.hidden) search.value = '';
+            const query = search.value.trim().toLowerCase();
+            let shown = 0;
+            for (const [i, el] of Array.from(holder.children).entries()) {
+                el.hidden = ![rows[i].source, rows[i].target].some(text => text.toLowerCase().includes(query));
+                if (!el.hidden) shown++;
+            }
+            empty.hidden = !query || shown > 0;
+        }
+        search.oninput = filter;
         panel.disabled = kind === 'local' && !state.key;
         toggle.checked = book.enabled !== false;
         function report() {
@@ -441,15 +505,18 @@ export function mountPreferences(root, settings, getContext, saveSettings, saveM
                     rows.splice(i, 1);
                     commit();
                     draw();
-                    (holder.children[i]?.querySelector('input') || panel.querySelector('[data-add]')).focus();
+                    const next = holder.children[i];
+                    (next && !next.hidden ? next.querySelector('input') : panel.querySelector('[data-add]')).focus();
                 };
                 holder.append(el);
             }
             report();
+            filter();
         }
         toggle.onchange = commit;
         panel.querySelector('[data-add]').onclick = () => {
             if (!valid()) return;
+            search.value = '';
             rows.push({source: '', target: ''});
             draw();
             holder.lastElementChild.querySelector('input').focus();
