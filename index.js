@@ -2284,12 +2284,8 @@ const createTranslateButtons = (mesBlock) => {
     }
 
     // 버튼들을 메시지에 추가
-    extraMesButtons.prepend(deleteButton);
-    extraMesButtons.prepend(paragraphButton);
-    extraMesButtons.prepend(editButton);
-    extraMesButtons.prepend(toggleButton);
-    extraMesButtons.prepend(newTranslateButton);
-    extraMesButtons.prepend(legacyTranslateButton);
+    extraMesButtons.prepend(legacyTranslateButton, newTranslateButton, toggleButton,
+        editButton, paragraphButton, deleteButton);
 
     // [신규] 다시 그려진 메시지가 번역 중이면 취소 아이콘 유지
     if (activeTranslationJobs.has(String(messageId))) {
@@ -2469,10 +2465,10 @@ function updateInputTranslateButton() {
 jQuery(async () => {
     try {
         // 필요한 HTML과 CSS 로드
-        const timestamp = Date.now();
+        const assetVersion = '1.7.1';
         const [html, buttonHtml] = await Promise.all([
-            $.get(`${extensionFolderPath}/index.html?v=${timestamp}`),
-            $.get(`${extensionFolderPath}/buttons.html?v=${timestamp}`),
+            $.get(`${extensionFolderPath}/index.html?v=${assetVersion}`),
+            $.get(`${extensionFolderPath}/buttons.html?v=${assetVersion}`),
         ]);
 
         if ($('#llt-panel').length) return;
@@ -2487,7 +2483,7 @@ jQuery(async () => {
         if (menu.length && wand.length) $('#llt-quick-settings').appendTo(menu);
         const container = $('#translation_container').first();
         (container.length ? container : $('#extensions_settings')).append(html);
-        $('<link>', { rel: 'stylesheet', href: `${extensionFolderPath}/style.css?v=${timestamp}` }).appendTo('head');
+        $('<link>', { rel: 'stylesheet', href: `${extensionFolderPath}/style.css?v=${assetVersion}` }).appendTo('head');
         refreshPreferences = mountPreferences(document.querySelector('#llt-panel'), extensionSettings,
             getContext, saveSettingsDebounced, saveMetadataDebounced, callGenericPopup, POPUP_TYPE);
         $('#llt-panel .parameterbox').each(function () {
@@ -2941,12 +2937,8 @@ function initializeEventHandlers() {
             mutations.forEach((mutation) => {
                 mutation.addedNodes.forEach((node) => {
                     if (node.classList?.contains('mes')) {
-                        const $node = $(node);
-                        if (!$node.find('.mes_llm_translate').length) {
-                            createTranslateButtons($node);
-                            // 새로 생성된 버튼들의 가시성 업데이트
-                            setTimeout(() => updateButtonVisibility(), 10);
-                        }
+                        // 새 버튼의 표시 설정은 생성 시 적용하므로 전체 채팅을 다시 훑을 필요가 없다.
+                        createTranslateButtons($(node));
                     }
                 });
             });
