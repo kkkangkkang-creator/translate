@@ -76,3 +76,54 @@ test('general presets cannot overwrite or export private settings', () => {
     assert.equal(settings.llm_model, 'new');
     assert.equal(instructions(settings, ctx, 'oak'), before);
 });
+
+test('multiple voices preserve direction even without explicit speaker names in the source', () => {
+    const { settings, ctx, profile } = fixture();
+    profile.voiceCards = [
+        { name: 'Pilot', style: 'plain', listeners: [{ name: 'Archivist', style: 'formal' }, { name: 'Cook', style: 'cheerful' }] },
+        { name: 'Archivist', style: 'soft', listeners: [{ name: 'Pilot', style: 'terse' }] },
+    ];
+    const prompt = () => instructions(settings, ctx, 'Welcome back.');
+    const speakers = () => JSON.parse(prompt().split('\n').find(s => s.startsWith('[{')));
+    assert.deepEqual(speakers(), [
+        { speaker: 'Pilot', defaultStyle: 'plain', exceptions: [{ to: 'Archivist', style: 'formal' }, { to: 'Cook', style: 'cheerful' }] },
+        { speaker: 'Archivist', defaultStyle: 'soft', exceptions: [{ to: 'Pilot', style: 'terse' }] },
+    ]);
+    assert.doesNotMatch(prompt(), /short sentences/);
+    assert.doesNotMatch(instructions(settings, ctx, 'Welcome back.', true), /Dialogue voices|Pilot/);
+    const initial = variantFor(settings, ctx, 'hello');
+    profile.voiceCards[0].listeners[0].style = 'casual';
+    assert.notEqual(variantFor(settings, ctx, 'hello'), initial);
+    profile.voiceCards[1].enabled = false;
+    assert.equal(speakers().length, 1);
+    assert.doesNotMatch(prompt(), /terse/);
+    profile.voiceEnabled = false;
+    assert.doesNotMatch(prompt(), /Dialogue voices/);
+    assert.match(prompt(), /metric/);
+});
+
+test('drafts and incomplete exceptions do not enter requests, complete exceptions can stand alone', () => {
+    const { settings, ctx, profile } = fixture();
+    profile.voiceCards = [
+        { name: '', style: 'unfinished', listeners: [] },
+        { name: 'Pilot', style: '', listeners: [{ name: '', style: 'partial' }, { name: 'Cook', style: 'concise' }] },
+    ];
+    const prompt = instructions(settings, ctx, '');
+    assert.doesNotMatch(prompt, /unfinished|partial|short sentences/);
+    assert.match(prompt, /concise/);
+    profile.voiceCards = [];
+    assert.doesNotMatch(instructions(settings, ctx, ''), /short sentences|Dialogue voices/);
+});
+
+test('legacy voices remain readable without mutating settings, with group isolation', () => {
+    const { settings, ctx } = fixture();
+    const previous = JSON.stringify(settings);
+    assert.match(instructions(settings, ctx, ''), /"speaker":"Guide"/);
+    assert.equal(JSON.stringify(settings), previous);
+    ctx.groupId = 'fleet';
+    assert.doesNotMatch(instructions(settings, ctx, ''), /short sentences/);
+    settings.translationProfiles['group:fleet'] = { voice: 'polite' };
+    assert.match(instructions(settings, ctx, ''), /polite/);
+    delete ctx.groupId;
+    assert.doesNotMatch(instructions(settings, ctx, ''), /polite/);
+});

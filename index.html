@@ -8,7 +8,8 @@
             <div class="llt-content">
                 <div class="llt-tabs" role="group" aria-label="번역 설정">
                     <button type="button" data-llt-tab aria-controls="llt-main" aria-pressed="true">기본</button>
-                    <button type="button" data-llt-tab aria-controls="llt-rules" aria-pressed="false">규칙·말투</button>
+                    <button type="button" data-llt-tab aria-controls="llt-rules" aria-pressed="false">규칙</button>
+                    <button type="button" data-llt-tab aria-controls="llt-voices" aria-pressed="false">말투</button>
                     <button type="button" data-llt-tab aria-controls="llt-terms" aria-pressed="false">용어집</button>
                     <button type="button" data-llt-tab aria-controls="llt-config" aria-pressed="false">고급</button>
                 </div>
@@ -183,7 +184,7 @@
                     <button class="menu_button" type="button" id="llm_translation_clear">이 채팅 전체를 원문으로 보기</button>
                 </section>
                 <section id="llt-rules" hidden>
-                    <small>입력한 내용은 자동 저장돼. 저장을 누르면 이 캐릭터의 다른 채팅에서도 쓸 수 있는 프리셋이 돼.</small>
+                    <small>규칙은 자동 저장돼. 저장 버튼으로 프리셋을 만들 수 있어.</small>
                     <fieldset class="llt-group" data-llt-rule="character" aria-label="캐릭터 규칙">
                         <div class="llt-fields">
                             <div class="llt-heading">
@@ -195,7 +196,7 @@
                                 <button type="button" class="menu_button" data-save title="새 이름으로 저장하거나 같은 이름으로 덮어쓰기">저장</button>
                                 <button type="button" class="menu_button" data-remove aria-label="캐릭터 규칙 프리셋 삭제" title="프리셋 삭제"><i class="fa-solid fa-trash"></i></button>
                             </div>
-                            <textarea class="text_pole" id="llm_char_rule_prompt" rows="3" aria-label="캐릭터 규칙" placeholder="이 캐릭터의 모든 채팅에 적용할 규칙"></textarea>
+                            <textarea class="text_pole" id="llm_char_rule_prompt" rows="2" aria-label="캐릭터 규칙" placeholder="이 캐릭터의 모든 채팅에 적용할 규칙"></textarea>
                         </div>
                     </fieldset>
                     <fieldset class="llt-group" data-llt-rule="chat" aria-label="채팅 규칙">
@@ -209,22 +210,62 @@
                                 <button type="button" class="menu_button" data-save title="새 이름으로 저장하거나 같은 이름으로 덮어쓰기">저장</button>
                                 <button type="button" class="menu_button" data-remove aria-label="채팅 규칙 프리셋 삭제" title="프리셋 삭제"><i class="fa-solid fa-trash"></i></button>
                             </div>
-                            <textarea class="text_pole" id="llm_rule_prompt" rows="3" aria-label="채팅 규칙" placeholder="이 채팅에서 우선할 규칙"></textarea>
+                            <textarea class="text_pole" id="llm_rule_prompt" rows="2" aria-label="채팅 규칙" placeholder="이 채팅에서 우선할 규칙"></textarea>
                         </div>
                     </fieldset>
-                    <fieldset class="llt-group" data-llt-rule="voice" aria-label="캐릭터 말투">
+                    <small>규칙은 채팅 번역과 재번역에 적용돼.</small>
+                </section>
+                <section id="llt-voices" hidden>
+                    <fieldset id="llt-speakers" class="llt-group" aria-label="인물별 말투 카드">
                         <div class="llt-fields">
                             <div class="llt-heading">
-                                <label><input type="checkbox" role="switch" aria-label="캐릭터 말투 적용"><strong>캐릭터 말투</strong></label>
-                                <button type="button" class="menu_button" title="캐릭터 말투 크게 보기" aria-label="캐릭터 말투 크게 보기" data-expand><i class="fa-solid fa-expand"></i></button>
+                                <label><input type="checkbox" role="switch" id="llt-voices-enabled" aria-label="말투 카드 전체 적용"><strong>말투 카드</strong></label>
+                                <output id="llt-voice-count"></output>
+                                <button type="button" class="menu_button" id="llt-add-voice"><i class="fa-solid fa-plus" aria-hidden="true"></i> 인물 추가</button>
                             </div>
-                            <textarea class="text_pole" id="llt-voice" rows="3" aria-label="캐릭터 말투" placeholder="예) 대사는 짧은 존댓말로, 상대를 부를 때는 직함을 사용해."></textarea>
+                            <input class="text_pole" type="search" id="llt-voice-search" aria-label="등장인물 검색" placeholder="이름으로 찾기" hidden>
+                            <div id="llt-voice-list"></div>
+                            <small id="llt-voice-empty"></small>
                         </div>
                     </fieldset>
-                    <small>규칙과 말투는 채팅 번역과 재번역에 적용돼. 입력 번역에는 용어집만 사용해.</small>
+                    <small>이 봇의 모든 채팅에 자동 저장돼. 켜 둔 카드는 채팅 번역과 재번역에만 사용해.</small>
+                    <template id="llt-voice-template">
+                        <div class="llt-card">
+                            <div class="llt-card-head">
+                                <label><input type="checkbox" role="switch" data-voice-active></label>
+                                <button type="button" class="llt-card-toggle" aria-expanded="false">
+                                    <strong data-voice-title></strong>
+                                    <span data-voice-preview></span>
+                                    <i class="fa-solid fa-chevron-down" aria-hidden="true"></i>
+                                </button>
+                            </div>
+                            <div class="llt-card-edit" hidden>
+                                <label>인물 이름
+                                    <input class="text_pole" type="text" data-voice-name placeholder="이름 또는 원어명과 번역명">
+                                </label>
+                                <label>기본 말투
+                                    <textarea class="text_pole" data-voice-style rows="2" placeholder="평소 말투, 호칭, 문장 끝맺음"></textarea>
+                                </label>
+                                <div class="llt-exceptions-title" hidden>상대별 예외</div>
+                                <div class="llt-listeners"></div>
+                                <div class="llt-heading">
+                                    <button type="button" class="menu_button" data-listener-add><i class="fa-solid fa-plus" aria-hidden="true"></i> 예외 추가</button>
+                                    <button type="button" class="menu_button" data-voice-delete>카드 삭제</button>
+                                    <button type="button" class="menu_button" data-voice-close>접기</button>
+                                </div>
+                            </div>
+                        </div>
+                    </template>
+                    <template id="llt-listener-template">
+                        <div class="llt-listener">
+                            <input type="text" class="text_pole" aria-label="대화 상대" data-listener-name placeholder="상대 이름">
+                            <textarea class="text_pole" aria-label="이 상대에게만 쓸 말투" data-listener-style rows="2" placeholder="이 상대에게만 쓸 말투"></textarea>
+                            <button type="button" class="menu_button" aria-label="상대별 예외 삭제" title="예외 삭제"><i class="fa-solid fa-trash"></i></button>
+                        </div>
+                    </template>
                 </section>
                 <section id="llt-terms" hidden>
-                    <small>원문에 있는 용어만 번역 요청에 포함해. 같은 원어는 캐릭터 용어집이 우선이고, 입력 번역은 반대 방향으로 적용돼.</small>
+                    <small>원문에 나온 용어만 보내. 캐릭터 용어가 우선이고 입력 번역은 반대로 적용돼.</small>
                     <fieldset class="llt-group" data-llt-book="common" aria-label="공통 용어집">
                         <div class="llt-fields">
                             <div class="llt-heading">
@@ -302,10 +343,10 @@
                                 value="5">
                             </div>
                                 <label class="flex-container">
-                                <input type="checkbox" id="llm_context_include_user">{{llmContext}}에 유저 메시지 포함
+                                <input type="checkbox" id="llm_context_include_user">유저 메시지 포함
                             </label>
                             <label class="flex-container">
-                                <input type="checkbox" id="llm_context_exclude_last" checked>{{llmContext}}에서 마지막 메시지 제외 (채팅 번역용)
+                                <input type="checkbox" id="llm_context_exclude_last" checked>채팅 번역 시 마지막 메시지 제외
                             </label>
                             <small>프롬프트에 {{llmContext}}를 넣으면 최근 메시지를 함께 보내.</small>            <div>
                                 <label for="llm_user_regexes" class="flex-container align-items-center space-between">

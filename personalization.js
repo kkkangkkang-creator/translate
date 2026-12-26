@@ -26,6 +26,26 @@ export function characterKey(ctx) {
     return id ? 'char:' + id : null;
 }
 
+// Adapt old profiles on read. Persist the new format only after an edit.
+function voiceCards(profile, ctx) {
+    if (Array.isArray(profile.voiceCards)) return profile.voiceCards;
+    if (!profile.voice?.trim()) return [];
+    const group = ctx.groupId != null && ctx.groupId !== '';
+    const name = group ? '' : ctx.characters?.[ctx.characterId]?.name;
+    return [{ name: name || '기존 말투', style: profile.voice, enabled: true, listeners: [], legacyGroup: group }];
+}
+
+function speakerRule(card) {
+    if (card.enabled === false || !card.name.trim()) return null;
+    const rule = { speaker: card.legacyGroup ? 'current speaking group member' : card.name.trim() };
+    if (card.style.trim()) rule.defaultStyle = card.style.trim();
+    const exceptions = card.listeners
+        .filter(row => row.name.trim() && row.style.trim())
+        .map(row => ({ to: row.name.trim(), style: row.style.trim() }));
+    if (exceptions.length) rule.exceptions = exceptions;
+    return rule.defaultStyle || rule.exceptions ? rule : null;
+}
+
 function read(settings, ctx) {
     const key = characterKey(ctx);
     const profile = key && settings[PROFILES]?.[key] || {};
@@ -34,7 +54,7 @@ function read(settings, ctx) {
         key, profile,
         character: { text: key && settings[RULES]?.[key] || '', enabled: profile.rulesEnabled !== false },
         chat: { text: meta[CHAT_RULE] || '', enabled: meta[CHAT_SWITCH] !== false },
-        voice: { text: profile.voice || '', enabled: profile.voiceEnabled !== false },
+        voice: { cards: voiceCards(profile, ctx), enabled: profile.voiceEnabled !== false },
         common: settings[COMMON] || {},
         local: profile.glossary || {},
     };
@@ -55,10 +75,18 @@ export function instructions(settings, ctx, text, input = false) {
     const parts = [];
     if (!input) {
         if (character.enabled && character.text.trim()) parts.push('[Character Rules]\n' + character.text.trim());
-        if (voice.enabled && voice.text.trim()) {
-            parts.push('[Character voice — use only for this character’s dialogue, never for narration or other speakers]\n'
-                + (ctx.groupId != null && ctx.groupId !== '' ? '' : (ctx.characters?.[ctx.characterId]?.name || '') + '\n')
-                + voice.text.trim());
+        if (voice.enabled && voice.cards.length) {
+            const speakers = voice.cards.map(speakerRule).filter(Boolean);
+            if (speakers.length) {
+                parts.push([
+                    '[Dialogue voices]',
+                    'Identify the speaker and listener for each line from the text and context. Apply only that speaker’s style to their dialogue.',
+                    'Use the default style unless an exception matches the listener. Then apply that exception only in the stated direction.',
+                    'If the listener is unclear, keep the default style. If the speaker is unclear or unlisted, preserve the original register.',
+                    'Do not apply voices to narration. Do not add speaker labels, names or notes.',
+                    JSON.stringify(speakers),
+                ].join('\n'));
+            }
         }
         if (chat.enabled && chat.text.trim()) parts.push('[Chat Rules — take priority over character rules]\n' + chat.text.trim());
     }
@@ -78,7 +106,7 @@ export function instructions(settings, ctx, text, input = false) {
 export function variantFor(settings, ctx, source) {
     const rules = instructions(settings, ctx, source);
     const state = read(settings, ctx);
-    if (!rules && !state.character.text && !state.chat.text && !state.voice.text) return '';
+    if (!rules && !state.character.text && !state.chat.text && !state.voice.cards.some(card => card.name.trim() && (card.style.trim() || card.listeners.length))) return '';
     const value = JSON.stringify([state.key, ctx.chatId, rules]);
     let a = 5381, b = 2166136261;
     for (let i = 0; i < value.length; i++) {
@@ -121,14 +149,9 @@ export function mountPreferences(root, settings, getContext, saveSettings, saveM
             meta[CHAT_SWITCH] = enabled;
             saveMetadata();
         } else {
-            if (kind === 'character') {
-                if (!settings[RULES]) settings[RULES] = {};
-                settings[RULES][characterKey(getContext())] = text;
-                profile().rulesEnabled = enabled;
-            } else {
-                profile().voice = text;
-                profile().voiceEnabled = enabled;
-            }
+            if (!settings[RULES]) settings[RULES] = {};
+            settings[RULES][characterKey(getContext())] = text;
+            profile().rulesEnabled = enabled;
             saveSettings();
         }
     }
@@ -219,6 +242,161 @@ export function mountPreferences(root, settings, getContext, saveSettings, saveM
         };
     }
 
+    function renderVoices(state) {
+        const panel = find('#llt-speakers');
+        const master = find('#llt-voices-enabled');
+        const add = find('#llt-add-voice');
+        const search = find('#llt-voice-search');
+        const list = find('#llt-voice-list');
+        const empty = find('#llt-voice-empty');
+        const count = find('#llt-voice-count');
+        const cards = state.voice.cards.map(card => ({
+            ...card, listeners: card.listeners.map(row => ({ ...row })),
+        }));
+        const version = generation;
+        const canEdit = () => version === generation && !panel.disabled && valid();
+        panel.disabled = !state.key;
+        master.checked = state.voice.enabled;
+        search.value = '';
+        list.textContent = '';
+
+        function report() {
+            const active = master.checked ? cards.filter(speakerRule).length : 0;
+            count.textContent = master.checked ? active + ' / ' + cards.length + '명' : '전체 꺼짐';
+            panel.classList.toggle('llt-off', !master.checked);
+            search.hidden = cards.length < 5;
+            if (search.hidden) search.value = '';
+            const query = search.value.trim().toLowerCase();
+            let visible = 0;
+            for (const [i, item] of Array.from(list.children).entries()) {
+                item.hidden = !cards[i].name.toLowerCase().includes(query);
+                if (!item.hidden) visible++;
+            }
+            empty.hidden = visible > 0;
+            empty.textContent = !state.key ? '먼저 캐릭터를 선택해 줘.'
+                : cards.length ? '일치하는 인물이 없어.' : '인물을 추가해서 기본 말투와 상대별 예외를 적어 줘.';
+        }
+
+        function commit() {
+            if (!canEdit()) return;
+            const owner = profile();
+            owner.voiceEnabled = master.checked;
+            owner.voiceCards = cards;
+            delete owner.voice;
+            saveSettings();
+            report();
+        }
+
+        function mountCard(card) {
+            const item = find('#llt-voice-template').content.firstElementChild.cloneNode(true);
+            const get = selector => item.querySelector(selector);
+            const toggle = get('[data-voice-active]');
+            const title = get('[data-voice-title]');
+            const preview = get('[data-voice-preview]');
+            const expand = get('.llt-card-toggle');
+            const editor = get('.llt-card-edit');
+            const name = get('[data-voice-name]');
+            const style = get('[data-voice-style]');
+            const listeners = get('.llt-listeners');
+            const addListener = get('[data-listener-add]');
+            toggle.checked = card.enabled !== false;
+            name.value = card.name;
+            style.value = card.style;
+
+            function open(value) {
+                editor.hidden = !value;
+                expand.setAttribute('aria-expanded', String(value));
+            }
+            function summarize() {
+                get('.llt-exceptions-title').hidden = !card.listeners.length;
+                title.textContent = card.name.trim() || '이름 미입력';
+                toggle.setAttribute('aria-label', title.textContent + ' 말투 적용');
+                const rule = speakerRule(card);
+                const n = rule?.exceptions?.length;
+                preview.textContent = !toggle.checked ? '꺼짐' : !rule ? '미완성'
+                    : [n && '예외 ' + n + '개', rule.defaultStyle].filter(Boolean).join(' · ');
+                item.classList.toggle('llt-muted', !toggle.checked);
+            }
+            function update() {
+                if (!canEdit()) return;
+                if (name.value !== card.name) delete card.legacyGroup;
+                card.name = name.value;
+                card.style = style.value;
+                card.enabled = toggle.checked;
+                if (search.value && !card.name.toLowerCase().includes(search.value.trim().toLowerCase())) search.value = '';
+                summarize();
+                commit();
+            }
+            toggle.onchange = name.oninput = style.oninput = update;
+            expand.onclick = () => open(editor.hidden);
+            get('[data-voice-close]').onclick = () => {
+                open(false);
+                expand.focus({ preventScroll: true });
+            };
+            get('[data-voice-delete]').onclick = async () => {
+                if (!canEdit()) return;
+                if ((card.name || card.style || card.listeners.length) &&
+                    !await popup('이 인물의 말투 카드와 상대별 예외를 모두 삭제할까?', types.CONFIRM)) return;
+                if (!canEdit() || !list.contains(item)) return;
+                const next = item.nextElementSibling || item.previousElementSibling;
+                cards.splice(cards.indexOf(card), 1);
+                item.remove();
+                commit();
+                (next && !next.hidden ? next.querySelector('.llt-card-toggle') : add).focus();
+            };
+            function mountListener(row) {
+                const el = find('#llt-listener-template').content.firstElementChild.cloneNode(true);
+                const target = el.querySelector('input');
+                const exception = el.querySelector('textarea');
+                target.value = row.name;
+                exception.value = row.style;
+                target.oninput = exception.oninput = () => {
+                    if (!canEdit()) return;
+                    row.name = target.value;
+                    row.style = exception.value;
+                    update();
+                };
+                el.querySelector('button').onclick = async () => {
+                    if (!canEdit()) return;
+                    if ((row.name || row.style) && !await popup('이 상대에게 지정한 예외를 삭제할까?', types.CONFIRM)) return;
+                    if (!canEdit() || !list.contains(el)) return;
+                    card.listeners.splice(card.listeners.indexOf(row), 1);
+                    el.remove();
+                    update();
+                    addListener.focus();
+                };
+                listeners.append(el);
+                return target;
+            }
+            card.listeners.forEach(mountListener);
+            addListener.onclick = () => {
+                if (!canEdit()) return;
+                const row = { name: '', style: '' };
+                card.listeners.push(row);
+                mountListener(row).focus();
+                update();
+            };
+            list.append(item);
+            summarize();
+            return { open, name };
+        }
+
+        cards.forEach(mountCard);
+        master.onchange = commit;
+        search.oninput = report;
+        add.onclick = () => {
+            if (!canEdit()) return;
+            search.value = '';
+            const card = { name: '', style: '', enabled: true, listeners: [] };
+            cards.push(card);
+            const view = mountCard(card);
+            view.open(true);
+            commit();
+            view.name.focus();
+        };
+        report();
+    }
+
     function renderBook(panel, state) {
         const kind = panel.dataset.lltBook;
         const toggle = panel.querySelector('input[type=checkbox]');
@@ -289,6 +467,7 @@ export function mountPreferences(root, settings, getContext, saveSettings, saveM
             : ctx.characters?.[ctx.characterId]?.name;
         find('#llt-scope').textContent = state.key ? [name, ctx.chatId].filter(Boolean).join('  /  ') : '캐릭터를 선택해 줘';
         root.querySelectorAll('[data-llt-rule]').forEach(panel => renderRule(panel, state));
+        renderVoices(state);
         root.querySelectorAll('[data-llt-book]').forEach(panel => renderBook(panel, state));
     }
     root.querySelectorAll('[data-expand]').forEach(button => {
