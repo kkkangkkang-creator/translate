@@ -17,7 +17,7 @@ import { SlashCommand } from '../../../slash-commands/SlashCommand.js';
 import { ARGUMENT_TYPE, SlashCommandArgument, SlashCommandNamedArgument } from '../../../slash-commands/SlashCommandArgument.js';
 
 import { savedTranslation, syncTranslation, watchQuickEdits } from './corrections.js';
-import { instructions, modelSettings, replaceModelSettings, mountPreferences, variantFor } from './personalization.js';
+import { instructions, modelSettings, replaceModelSettings, mountPreferences, prepareTranslation, filterForTranslation, translationContext, filterSignature } from './personalization.js';
 
 const DB_NAME = 'LLMtranslatorDB';
 const STORE_NAME = 'translations';
@@ -760,38 +760,23 @@ function bindInputOverrideEvents() {
     });
 }
 
-// 커스텀 플레이스홀더 치환 함수
-function substituteCustomPlaceholders(prompt, isInputTranslation = false) {
-    if (!prompt.includes('{{llmContext}}')) {
-        return prompt;
-    }
+// 편집 중인 번역 지침도 요청을 준비할 때 함께 읽는다.
+function activePrompt(prompt = extensionSettings.llm_prompt_chat) {
+    if (prompt !== extensionSettings.llm_prompt_chat) return prompt;
+    const value = document.getElementById('llm_prompt_editor')?.value;
+    const id = document.getElementById('llt_prompt_select')?.value;
+    if (value?.trim() && id && (id === 'llm_prompt_chat' || id === extensionSettings.selected_translation_prompt_id)) return value;
+    return prompt;
+}
 
-    const count = extensionSettings.context_message_count || 5;
-    const includeUser = extensionSettings.context_include_user || false;
-    const excludeLast = extensionSettings.context_exclude_last && !isInputTranslation;
-    const context = getContext();
+function messageRequest(message, original) {
+    return prepareTranslation(extensionSettings, getContext(), original, message, activePrompt());
+}
 
-    if (!context?.chat?.length) {
-        return prompt.replace(/\{\{llmContext\}\}/g, '');
-    }
-
-    let messages;
-    if (excludeLast) {
-        // 채팅 번역시 마지막 메시지 제외 (번역 대상과 중복 방지)
-        messages = context.chat
-            .slice(-count - 1, -1)
-            .filter(m => includeUser || !m.is_user)
-            .map(m => m.mes)
-            .join('\n\n');
-    } else {
-        messages = context.chat
-            .slice(-count)
-            .filter(m => includeUser || !m.is_user)
-            .map(m => m.mes)
-            .join('\n\n');
-    }
-
-    return prompt.replace(/\{\{llmContext\}\}/g, messages);
+function skipEmptyTranslation(text, source) {
+    if (text.trim()) return false;
+    if (source !== 'auto' && source !== 'batch') toastr.info('필터 적용 후 번역할 내용이 없어.');
+    return true;
 }
 
 // API 호출 로직 (수정됨 - API 키 검증 추가)
@@ -1383,8 +1368,13 @@ function fixMalformedPlaceholders(text) {
 // 통합된 번역 함수 (고정 패턴 + 스마트 보정 적용 + 프롬프트/매크로 로직 복구)
 async function translate(text, options = {}) {
     try {
-        if (!text || text.trim() === '') {
-            return '';
+        const { request, additionalGuidance = '', isInputTranslation = false } = options;
+        if (!text || !text.trim()) return '';
+        // Message paths prepare a filtered copy before cache lookup. Direct
+        // commands and composer translations arrive without such a snapshot.
+        if (!request) {
+            text = filterForTranslation(text, { is_user: isInputTranslation });
+            if (!text.trim()) throw new Error('필터 적용 후 번역할 내용이 없어.');
         }
 
         // ==================================================================================
@@ -1412,50 +1402,8 @@ async function translate(text, options = {}) {
         const expectedMaskCount = protectedBlocks.length;
 
         // ==================================================================================
-        // [기존 로직 복구] 2. 옵션 및 프롬프트 선택 로직 (UI 실시간 반영)
-        // ==================================================================================
-        const {
-            prompt = extensionSettings.llm_prompt_chat,
-            additionalGuidance = '',
-            isInputTranslation = false,
-            isRetranslation = false
-        } = options;
-
-        // 커스텀 프롬프트 적용 (실시간 텍스트필드 값 사용)
-        let finalPrompt = prompt;
-
-        // 채팅 번역 프롬프트인 경우, 텍스트필드의 현재 값을 실시간 반영
-        if (prompt === extensionSettings.llm_prompt_chat) {
-            const editorElement = document.getElementById('llm_prompt_editor');
-            const selectElement = document.getElementById('llt_prompt_select');
-
-            // 텍스트필드의 현재 값을 사용 (저장하지 않아도 번역에 반영됨)
-            if (editorElement && selectElement) {
-                const selectedValue = selectElement.value;
-                const currentEditorValue = editorElement.value;
-
-                // 1. 채팅 번역 프롬프트가 선택되어 있는 경우
-                if (selectedValue === 'llm_prompt_chat') {
-                    if (currentEditorValue && currentEditorValue.trim() !== '') {
-                        finalPrompt = currentEditorValue;
-                    }
-                }
-                // 2. 커스텀 프롬프트가 선택되어 있는 경우
-                else if (extensionSettings.selected_translation_prompt_id === selectedValue) {
-                    if (currentEditorValue && currentEditorValue.trim() !== '') {
-                        finalPrompt = currentEditorValue;
-                    }
-                }
-            }
-        }
-
-        // ==================================================================================
-        // [기존 로직 복구] 3. 플레이스홀더 치환 및 프롬프트 조립
-        // ==================================================================================
-        
-        // 커스텀 플레이스홀더 치환 ({{llmContext}} 등)
-        finalPrompt = substituteCustomPlaceholders(finalPrompt, isInputTranslation);
-
+        // Keep prompt instructions and glossary entries outside the filter.
+        const finalPrompt = options.prompt ?? request?.prompt ?? activePrompt();
         const guidance = instructions(extensionSettings, getContext(), maskedText, isInputTranslation);
         let fullPrompt = guidance ? guidance + '\n\n' + finalPrompt : finalPrompt;
         // 추가 지침(가이던스) 추가
@@ -1467,7 +1415,10 @@ async function translate(text, options = {}) {
         fullPrompt += `\n\n${maskedText}`;
 
         // 플레이스홀더 치환 (커스텀 먼저, 기본 매크로 다음)
-        fullPrompt = substituteCustomPlaceholders(fullPrompt, isInputTranslation);
+        if (fullPrompt.includes('{{llmContext}}')) {
+            const recent = request?.recent ?? translationContext(extensionSettings, getContext(), isInputTranslation);
+            fullPrompt = fullPrompt.replace(/\{\{llmContext\}\}/g, () => recent.text);
+        }
         fullPrompt = substituteParams(fullPrompt);
 
         // ==================================================================================
@@ -1594,15 +1545,22 @@ async function retranslateMessage(messageId, promptType, forceRetranslate = fals
 
     try {
         const originalText = substituteParams(message.mes, context.name1, message.name);
-        const variant = variantFor(extensionSettings, context, originalText);
-        const existingTranslation = await translationFor(message, originalText);
+        const request = messageRequest(message, originalText);
+        const { text, variant } = request;
+        if (skipEmptyTranslation(text, 'retranslate')) return;
+        // Do not reintroduce removed terms via an older, unfiltered draft.
+        const prior = message.extra.lltVariant ?? '';
+        const changedFilter = filterSignature(prior) !== filterSignature(variant);
+        const existingTranslation = changedFilter
+            ? await getTranslationFromDB(cacheKey(originalText, variant))
+            : await translationFor(message, originalText);
         if (controller.signal.aborted) throw makeCancelledError();
 
         let textToRetranslate, prompt;
 
         if (existingTranslation) {
             // 기존 번역이 있는 경우 - 재번역 수행
-            textToRetranslate = `[Original Text]:\n${originalText}\n\n[Translated Text]:\n${existingTranslation}`;
+            textToRetranslate = `[Original Text]:\n${text}\n\n[Translated Text]:\n${existingTranslation}`;
             const promptMap = {
                 'correction': 'llm_prompt_retranslate_correction',
                 'guidance': 'llm_prompt_retranslate_guidance',
@@ -1624,25 +1582,14 @@ async function retranslateMessage(messageId, promptType, forceRetranslate = fals
         } else {
             // 기존 번역이 없는 경우 - 새 번역 수행
             toastr.warning(`기존 번역문이 없습니다. 새로 번역합니다.`);
-            textToRetranslate = originalText;
-
-            // 채팅 번역 프롬프트도 텍스트필드 값 실시간 반영
-            const editorElement = document.getElementById('llm_prompt_editor');
-            const selectElement = document.getElementById('llt_prompt_select');
-            if (editorElement && selectElement && selectElement.value === 'llm_prompt_chat') {
-                const currentEditorValue = editorElement.value;
-                prompt = (currentEditorValue && currentEditorValue.trim() !== '')
-                    ? currentEditorValue
-                    : extensionSettings.llm_prompt_chat;
-            } else {
-                prompt = extensionSettings.llm_prompt_chat;
-            }
+            textToRetranslate = text;
+            prompt = request.prompt;
         }
 
         const options = {
             prompt,
             additionalGuidance: promptType === 'guidance' ? additionalGuidance : '',
-            isRetranslation: true,
+            request,
             signal: controller.signal
         };
 
@@ -1742,7 +1689,9 @@ async function translateMessage(messageId, forceTranslate = false, source = 'man
         if (!originalText || !originalText.trim()) return;
         if (!forceTranslate && savedTranslation(message, originalText)) return;
 
-        const variant = variantFor(extensionSettings, context, originalText);
+        const request = messageRequest(message, originalText);
+        const { text, variant } = request;
+        if (skipEmptyTranslation(text, source)) return;
         const key = cacheKey(originalText, variant);
         const cached = await getTranslationFromDB(key);
         if (controller.signal.aborted) throw makeCancelledError();
@@ -1750,7 +1699,7 @@ async function translateMessage(messageId, forceTranslate = false, source = 'man
             let result = cached;
             if (!result) {
                 toastr.info(`번역을 시작합니다 #${messageId}`);
-                result = await translate(originalText, { signal: controller.signal });
+                result = await translate(text, { request, signal: controller.signal });
                 if (controller.signal.aborted) throw makeCancelledError();
                 await addTranslationToDB(key, result);
             }
@@ -2465,7 +2414,7 @@ function updateInputTranslateButton() {
 jQuery(async () => {
     try {
         // 필요한 HTML과 CSS 로드
-        const assetVersion = '1.7.1';
+        const assetVersion = '1.8.0';
         const [html, buttonHtml] = await Promise.all([
             $.get(`${extensionFolderPath}/index.html?v=${assetVersion}`),
             $.get(`${extensionFolderPath}/buttons.html?v=${assetVersion}`),
@@ -2682,6 +2631,8 @@ async function handleMessageEdit(messageId) {
 
             // display_text 삭제 (실제로 수정된 경우에만)
             delete message.extra.display_text;
+            delete message.extra.lltVariant;
+            delete message.extra.original_translation_backup;
 
             // 현재 원문을 저장 (나중에 또 수정될 수 있으므로)
             message.extra.original_text_for_translation = currentOriginalText;
@@ -3081,7 +3032,7 @@ function cacheKey(text, variant) {
 }
 
 function messageKey(text, message) {
-    const variant = message.extra?.lltVariant ?? (message.extra?.display_text ? '' : variantFor(extensionSettings, getContext(), text));
+    const variant = message.extra?.lltVariant ?? (message.extra?.display_text ? '' : messageRequest(message, text).variant);
     return cacheKey(text, variant);
 }
 
@@ -3820,7 +3771,7 @@ SlashCommandParser.addCommandObject(SlashCommand.fromProps({
 
         try {
             // translate 함수는 prompt 옵션이 없으면 기본적으로 llm_prompt_chat을 사용함
-            const translatedText = await translate(textToTranslate, { prompt: customPrompt });
+            const translatedText = await translate(textToTranslate, { prompt: activePrompt(customPrompt) });
             return translatedText;
         } catch (error) {
             console.error('LLMTranslate Slash Command Error:', error);

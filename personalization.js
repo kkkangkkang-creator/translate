@@ -110,13 +110,60 @@ export function variantFor(settings, ctx, source) {
     const rules = instructions(settings, ctx, source);
     const state = read(settings, ctx);
     if (!rules && !state.character.text && !state.chat.text && !state.voice.cards.some(card => card.name.trim() && (card.style.trim() || card.listeners.length))) return '';
-    const value = JSON.stringify([state.key, ctx.chatId, rules]);
+    return fingerprint(JSON.stringify([state.key, ctx.chatId, rules]));
+}
+
+function fingerprint(value) {
     let a = 5381, b = 2166136261;
     for (let i = 0; i < value.length; i++) {
         a = Math.imul(a, 33) ^ value.charCodeAt(i);
         b = Math.imul(b ^ value.charCodeAt(i), 16777619);
     }
     return (a >>> 0).toString(36) + '-' + (b >>> 0).toString(36);
+}
+
+// ST-Filtering is optional. Look it up on demand so load order and folder
+// names do not matter. An empty string is a valid result, never a fallback.
+export function filterForTranslation(text, message) {
+    const filter = globalThis.stFilteringForTranslation;
+    if (typeof filter !== 'function') return text;
+    const result = filter(text, message);
+    if (typeof result !== 'string') throw new Error('번역 필터 결과를 확인해 줘.');
+    return result;
+}
+
+export function translationContext(settings, ctx, input) {
+    const count = settings.context_message_count || 5;
+    const chat = ctx?.chat || [];
+    const recent = settings.context_exclude_last && !input ? chat.slice(-count - 1, -1) : chat.slice(-count);
+    let changed = false;
+    const lines = [];
+    for (const message of recent) {
+        if (!message || (message.is_user && !settings.context_include_user)) continue;
+        const raw = message.mes ?? '';
+        const text = filterForTranslation(raw, message);
+        if (text !== raw) changed = true;
+        lines.push(text);
+    }
+    return { text: lines.join('\n\n'), changed };
+}
+
+export function filterSignature(variant) {
+    return typeof variant === 'string' && variant.startsWith('stf:') ? variant.split(':', 2)[1] : '';
+}
+
+// Use the same snapshot for lookup and generation. Keep original text as the
+// message identity for edits, swipe selection and the original-view toggle.
+export function prepareTranslation(settings, ctx, original, message, prompt) {
+    const text = filterForTranslation(original, message);
+    const recent = prompt.includes('{{llmContext}}') || text.includes('{{llmContext}}')
+        ? translationContext(settings, ctx, false) : null;
+    let variant = variantFor(settings, ctx, text);
+    if (text !== original || recent?.changed) {
+        const signature = fingerprint(JSON.stringify([text, recent?.changed ? recent.text : null]));
+        variant = 'stf:' + signature + ':' + variant;
+    }
+    return { text, variant, prompt, recent };
 }
 
 export function mountPreferences(drawer, settings, getContext, saveSettings, saveMetadata, popup, types) {
