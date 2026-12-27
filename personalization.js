@@ -73,11 +73,17 @@ function termMap(book) {
 }
 
 export function instructions(settings, ctx, text, input = false) {
+    return createTranslationGuide(settings, ctx, {}, input)(text);
+}
+
+// Freeze the selected rules and term pairs for one job. Expose only the
+// resulting text, never the settings, provider credentials or chat history.
+export function createTranslationGuide(settings, ctx, scope = {}, input = false) {
     const { character, chat, voice, common, local } = read(settings, ctx);
     const parts = [];
     if (!input) {
-        if (character.enabled && character.text.trim()) parts.push('[Character Rules]\n' + character.text.trim());
-        if (voice.enabled && voice.cards.length) {
+        if (scope.character !== false && character.enabled && character.text.trim()) parts.push('[Character Rules]\n' + character.text.trim());
+        if (scope.voices !== false && voice.enabled && voice.cards.length) {
             const speakers = voice.cards.map(speakerRule).filter(Boolean);
             if (speakers.length) {
                 parts.push([
@@ -90,19 +96,27 @@ export function instructions(settings, ctx, text, input = false) {
                 ].join('\n'));
             }
         }
-        if (chat.enabled && chat.text.trim()) parts.push('[Chat Rules — take priority over character rules]\n' + chat.text.trim());
+        if (scope.chat !== false && chat.enabled && chat.text.trim()) parts.push('[Chat Rules — take priority over character rules]\n' + chat.text.trim());
     }
     const merged = new Map();
-    for (const book of [common, local]) {
-        if (book.enabled !== false) for (const [id, pair] of termMap(book)) merged.set(id, pair);
+    for (const [book, enabled] of [[common, scope.common], [local, scope.local]]) {
+        if (enabled !== false && book.enabled !== false) {
+            for (const [id, pair] of termMap(book)) merged.set(id, pair);
+        }
     }
-    const haystack = text.toLowerCase();
-    const pairs = [...merged.values()].map(([a, b, mode]) => input ? [b, a, mode] : [a, b, mode])
-        .filter(([from, , mode]) => matchesTerm(haystack, from.toLowerCase(), mode))
-        .map(([a, b]) => [a, b])
-        .sort(([a], [b]) => b.length - a.length);
-    if (pairs.length) parts.push('[Glossary — use these source/target pairs where relevant, preferring longer matches]\n' + JSON.stringify(pairs));
-    return parts.join('\n\n');
+    const fixed = parts.join('\n\n');
+    const terms = [...merged.values()].map(([a, b, mode]) => input ? [b, a, mode] : [a, b, mode]);
+    return text => {
+        if (!terms.length || !text) return fixed;
+        const haystack = text.toLowerCase();
+        const pairs = terms
+            .filter(([from, , mode]) => matchesTerm(haystack, from.toLowerCase(), mode))
+            .map(([a, b]) => [a, b])
+            .sort(([a], [b]) => b.length - a.length);
+        if (!pairs.length) return fixed;
+        const glossary = '[Glossary — use these source/target pairs where relevant, preferring longer matches]\n' + JSON.stringify(pairs);
+        return fixed ? fixed + '\n\n' + glossary : glossary;
+    };
 }
 
 // Short, non-security cache identifier. Do not copy prompt text into chat metadata.

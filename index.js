@@ -17,7 +17,7 @@ import { SlashCommand } from '../../../slash-commands/SlashCommand.js';
 import { ARGUMENT_TYPE, SlashCommandArgument, SlashCommandNamedArgument } from '../../../slash-commands/SlashCommandArgument.js';
 
 import { savedTranslation, syncTranslation, watchQuickEdits } from './corrections.js';
-import { instructions, modelSettings, replaceModelSettings, mountPreferences, prepareTranslation, filterForTranslation, translationContext, filterSignature } from './personalization.js';
+import { instructions, createTranslationGuide, modelSettings, replaceModelSettings, mountPreferences, prepareTranslation, filterForTranslation, translationContext, filterSignature } from './personalization.js';
 
 const DB_NAME = 'LLMtranslatorDB';
 const STORE_NAME = 'translations';
@@ -36,6 +36,11 @@ if (!extensionSettings) {
     extensionSettings = {};
     extension_settings[extensionName] = extensionSettings;
 }
+
+// Side Story resolves this optional bridge at translation time, independent
+// of installation folder and startup order. Only use the active ST context.
+globalThis.stLlmTranslationGuide = (scope = {}) =>
+    createTranslationGuide(extension_settings[extensionName] ?? {}, getContext(), scope);
 
 // 번역 진행 상태 추적 (단순화)
 const translationInProgress = {};
@@ -2414,7 +2419,7 @@ function updateInputTranslateButton() {
 jQuery(async () => {
     try {
         // 필요한 HTML과 CSS 로드
-        const assetVersion = '1.8.0';
+        const assetVersion = '1.9.0';
         const [html, buttonHtml] = await Promise.all([
             $.get(`${extensionFolderPath}/index.html?v=${assetVersion}`),
             $.get(`${extensionFolderPath}/buttons.html?v=${assetVersion}`),
