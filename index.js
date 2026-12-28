@@ -775,7 +775,7 @@ function activePrompt(prompt = extensionSettings.llm_prompt_chat) {
 }
 
 function messageRequest(message, original) {
-    return prepareTranslation(extensionSettings, getContext(), original, message, activePrompt());
+    return prepareTranslation(extensionSettings, getContext(), original, message, activePrompt(), maskTranslation);
 }
 
 function skipEmptyTranslation(text, source) {
@@ -1370,6 +1370,23 @@ function fixMalformedPlaceholders(text) {
     return fixedText;
 }
 
+function createPlaceholder(index) {
+    return MASK_PATTERN.replace('{index}', index);
+}
+
+function maskTranslation(text) {
+    const protectedBlocks = [];
+    let maskedText = text;
+    for (const regex of getCombinedRegexes()) {
+        maskedText = maskedText.replace(regex, match => {
+            const placeholder = createPlaceholder(protectedBlocks.length);
+            protectedBlocks.push(match);
+            return placeholder;
+        });
+    }
+    return { maskedText, protectedBlocks };
+}
+
 // 통합된 번역 함수 (고정 패턴 + 스마트 보정 적용 + 프롬프트/매크로 로직 복구)
 async function translate(text, options = {}) {
     try {
@@ -1382,26 +1399,11 @@ async function translate(text, options = {}) {
             if (!text.trim()) throw new Error('필터 적용 후 번역할 내용이 없어.');
         }
 
-        // ==================================================================================
-        // [신규 기능 유지] 1. 번역 전 보호할 텍스트 마스킹 (Masking)
-        // ==================================================================================
-        const regexes = getCombinedRegexes();
-        const protectedBlocks = [];
-        let maskedText = text;
-
-        // 고정된 상수 패턴 사용
-        const createPlaceholder = (index) => {
-            return MASK_PATTERN.replace('{index}', index);
-        };
-
-        regexes.forEach(regex => {
-            maskedText = maskedText.replace(regex, (match) => {
-                // 현재 보호되는 블록의 인덱스를 사용하여 플레이스홀더 생성
-                const placeholder = createPlaceholder(protectedBlocks.length);
-                protectedBlocks.push(match);
-                return placeholder;
-            });
-        });
+        // A correction also contains the previous draft. Only the original
+        // masked source may activate voices, even when the draft names someone.
+        const { maskedText, protectedBlocks } = request?.masked && text === request.text
+            ? request.masked : maskTranslation(text);
+        const voiceSource = request?.masked?.maskedText ?? maskedText;
 
         // [디버그: 마스킹 추적] 원문에서 기대하는 마스킹 개수 저장
         const expectedMaskCount = protectedBlocks.length;
@@ -1409,7 +1411,7 @@ async function translate(text, options = {}) {
         // ==================================================================================
         // Keep prompt instructions and glossary entries outside the filter.
         const finalPrompt = options.prompt ?? request?.prompt ?? activePrompt();
-        const guidance = instructions(extensionSettings, getContext(), maskedText, isInputTranslation);
+        const guidance = instructions(extensionSettings, getContext(), maskedText, isInputTranslation, voiceSource);
         let fullPrompt = guidance ? guidance + '\n\n' + finalPrompt : finalPrompt;
         // 추가 지침(가이던스) 추가
         if (additionalGuidance && additionalGuidance.trim()) {
@@ -2419,7 +2421,7 @@ function updateInputTranslateButton() {
 jQuery(async () => {
     try {
         // 필요한 HTML과 CSS 로드
-        const assetVersion = '1.9.0';
+        const assetVersion = '1.10.0';
         const [html, buttonHtml] = await Promise.all([
             $.get(`${extensionFolderPath}/index.html?v=${assetVersion}`),
             $.get(`${extensionFolderPath}/buttons.html?v=${assetVersion}`),

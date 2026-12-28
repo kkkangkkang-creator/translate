@@ -48,6 +48,35 @@ function speakerRule(card) {
     return rule.defaultStyle || rule.exceptions ? rule : null;
 }
 
+// Snapshot matching keys separately from the speaker rules sent to the model.
+function voiceGuide(cards) {
+    const entries = [];
+    for (const card of cards) {
+        const rule = speakerRule(card);
+        if (!rule) continue;
+        const keys = card.activation === 'mention'
+            ? [card.name, card.aliases || ''].join(',').toLowerCase()
+                .split(/[,，、;；|/()（）\n]+/).map(key => key.trim()).filter(Boolean)
+            : null;
+        entries.push({ rule, keys });
+    }
+    return source => {
+        const text = source.replace(/\[\[__VAR_\d+__\]\]/g, ' ').toLowerCase();
+        const speakers = entries
+            .filter(({ keys }) => !keys || keys.some(key => matchesTerm(text, key)))
+            .map(({ rule }) => rule);
+        if (!speakers.length) return '';
+        return [
+            '[Dialogue voices]',
+            'Identify the speaker and listener for each line from the text and context. Apply only that speaker’s style to their dialogue.',
+            'Use the default style unless an exception matches the listener. Then apply that exception only in the stated direction.',
+            'If the listener is unclear, keep the default style. If the speaker is unclear or unlisted, preserve the original register.',
+            'Do not apply voices to narration. Do not add speaker labels, names or notes.',
+            JSON.stringify(speakers),
+        ].join('\n');
+    };
+}
+
 function read(settings, ctx) {
     const key = characterKey(ctx);
     const profile = key && settings[PROFILES]?.[key] || {};
@@ -72,31 +101,19 @@ function termMap(book) {
     return map;
 }
 
-export function instructions(settings, ctx, text, input = false) {
-    return createTranslationGuide(settings, ctx, {}, input)(text);
+export function instructions(settings, ctx, text, input = false, voiceSource = text) {
+    return createTranslationGuide(settings, ctx, {}, input, voiceSource)(text);
 }
 
 // Freeze the selected rules and term pairs for one job. Expose only the
 // resulting text, never the settings, provider credentials or chat history.
-export function createTranslationGuide(settings, ctx, scope = {}, input = false) {
+export function createTranslationGuide(settings, ctx, scope = {}, input = false, voiceSource) {
     const { character, chat, voice, common, local } = read(settings, ctx);
-    const parts = [];
+    let characterRule = '', chatRule = '', voices;
     if (!input) {
-        if (scope.character !== false && character.enabled && character.text.trim()) parts.push('[Character Rules]\n' + character.text.trim());
-        if (scope.voices !== false && voice.enabled && voice.cards.length) {
-            const speakers = voice.cards.map(speakerRule).filter(Boolean);
-            if (speakers.length) {
-                parts.push([
-                    '[Dialogue voices]',
-                    'Identify the speaker and listener for each line from the text and context. Apply only that speaker’s style to their dialogue.',
-                    'Use the default style unless an exception matches the listener. Then apply that exception only in the stated direction.',
-                    'If the listener is unclear, keep the default style. If the speaker is unclear or unlisted, preserve the original register.',
-                    'Do not apply voices to narration. Do not add speaker labels, names or notes.',
-                    JSON.stringify(speakers),
-                ].join('\n'));
-            }
-        }
-        if (scope.chat !== false && chat.enabled && chat.text.trim()) parts.push('[Chat Rules — take priority over character rules]\n' + chat.text.trim());
+        if (scope.character !== false && character.enabled && character.text.trim()) characterRule = '[Character Rules]\n' + character.text.trim();
+        if (scope.voices !== false && voice.enabled && voice.cards.length) voices = voiceGuide(voice.cards);
+        if (scope.chat !== false && chat.enabled && chat.text.trim()) chatRule = '[Chat Rules — take priority over character rules]\n' + chat.text.trim();
     }
     const merged = new Map();
     for (const [book, enabled] of [[common, scope.common], [local, scope.local]]) {
@@ -104,9 +121,9 @@ export function createTranslationGuide(settings, ctx, scope = {}, input = false)
             for (const [id, pair] of termMap(book)) merged.set(id, pair);
         }
     }
-    const fixed = parts.join('\n\n');
     const terms = [...merged.values()].map(([a, b, mode]) => input ? [b, a, mode] : [a, b, mode]);
     return text => {
+        const fixed = [characterRule, voices?.(voiceSource ?? text ?? ''), chatRule].filter(Boolean).join('\n\n');
         if (!terms.length || !text) return fixed;
         const haystack = text.toLowerCase();
         const pairs = terms
@@ -168,16 +185,17 @@ export function filterSignature(variant) {
 
 // Use the same snapshot for lookup and generation. Keep original text as the
 // message identity for edits, swipe selection and the original-view toggle.
-export function prepareTranslation(settings, ctx, original, message, prompt) {
+export function prepareTranslation(settings, ctx, original, message, prompt, mask) {
     const text = filterForTranslation(original, message);
     const recent = prompt.includes('{{llmContext}}') || text.includes('{{llmContext}}')
         ? translationContext(settings, ctx, false) : null;
-    let variant = variantFor(settings, ctx, text);
+    const masked = mask?.(text);
+    let variant = variantFor(settings, ctx, masked?.maskedText ?? text);
     if (text !== original || recent?.changed) {
         const signature = fingerprint(JSON.stringify([text, recent?.changed ? recent.text : null]));
         variant = 'stf:' + signature + ':' + variant;
     }
-    return { text, variant, prompt, recent };
+    return { text, variant, prompt, recent, masked };
 }
 
 export function mountPreferences(drawer, settings, getContext, saveSettings, saveMetadata, popup, types) {
@@ -406,11 +424,15 @@ export function mountPreferences(drawer, settings, getContext, saveSettings, sav
             const expand = get('.llt-card-toggle');
             const editor = get('.llt-card-edit');
             const name = get('[data-voice-name]');
+            const activation = get('[data-voice-activation]');
+            const aliases = get('[data-voice-aliases]');
             const style = get('[data-voice-style]');
             const listeners = get('.llt-listeners');
             const addListener = get('[data-listener-add]');
             toggle.checked = card.enabled !== false;
             name.value = card.name;
+            activation.value = card.activation === 'mention' ? 'mention' : 'always';
+            aliases.value = card.aliases || '';
             style.value = card.style;
 
             function open(value) {
@@ -419,13 +441,15 @@ export function mountPreferences(drawer, settings, getContext, saveSettings, sav
             }
             function summarize() {
                 get('.llt-exceptions-title').hidden = !card.listeners.length;
+                const conditional = activation.value === 'mention';
+                aliases.closest('label').hidden = !conditional;
                 title.textContent = card.name.trim() || '이름 미입력';
                 toggle.setAttribute('aria-label', title.textContent + ' 말투 적용');
                 const rule = speakerRule(card);
                 const targets = rule?.exceptions?.map(row => row.to) || [];
                 const direction = targets.length ? '→ ' + targets[0] + (targets.length > 1 ? ' 외 ' + (targets.length - 1) + '명' : '') : '';
                 preview.textContent = !toggle.checked ? '꺼짐' : !rule ? '미완성'
-                    : [direction, rule.defaultStyle].filter(Boolean).join(' · ');
+                    : [conditional ? '이름 감지' : '항상', direction, rule.defaultStyle].filter(Boolean).join(' · ');
                 expand.title = [rule?.defaultStyle, ...(rule?.exceptions || []).map(row => '→ ' + row.to + ' · ' + row.style)].filter(Boolean).join('\n');
                 item.classList.toggle('llt-muted', !toggle.checked);
             }
@@ -433,13 +457,15 @@ export function mountPreferences(drawer, settings, getContext, saveSettings, sav
                 if (!canEdit()) return;
                 if (name.value !== card.name) delete card.legacyGroup;
                 card.name = name.value;
+                card.activation = activation.value;
+                card.aliases = aliases.value;
                 card.style = style.value;
                 card.enabled = toggle.checked;
                 if (search.value && !card.name.toLowerCase().includes(search.value.trim().toLowerCase())) search.value = '';
                 summarize();
                 commit();
             }
-            toggle.onchange = name.oninput = style.oninput = update;
+            toggle.onchange = activation.onchange = name.oninput = aliases.oninput = style.oninput = update;
             expand.onclick = () => open(editor.hidden);
             get('[data-voice-close]').onclick = () => {
                 open(false);
@@ -447,7 +473,7 @@ export function mountPreferences(drawer, settings, getContext, saveSettings, sav
             };
             get('[data-voice-delete]').onclick = async () => {
                 if (!canEdit()) return;
-                if ((card.name || card.style || card.listeners.length) &&
+                if ((card.name || card.aliases || card.style || card.listeners.length) &&
                     !await popup('이 인물의 말투 카드와 상대별 예외를 모두 삭제할까?', types.CONFIRM)) return;
                 if (!canEdit() || !list.contains(item)) return;
                 const next = item.nextElementSibling || item.previousElementSibling;
@@ -499,7 +525,7 @@ export function mountPreferences(drawer, settings, getContext, saveSettings, sav
         add.onclick = () => {
             if (!canEdit()) return;
             search.value = '';
-            const card = { name: '', style: '', enabled: true, listeners: [] };
+            const card = { name: '', style: '', activation: 'mention', enabled: true, listeners: [] };
             cards.push(card);
             const view = mountCard(card);
             view.open(true);

@@ -60,7 +60,7 @@
                                 <small id="llt-voice-empty"></small>
                             </div>
                         </fieldset>
-                        <small>이 캐릭터의 모든 채팅에 자동 저장돼. 말투는 채팅 번역과 재번역에만 적용돼.</small>
+                        <small>이 캐릭터의 모든 채팅에 자동 저장돼. 이름 감지는 이번에 번역할 원문에서 인물 이름이나 별칭을 찾아.</small>
                         <template id="llt-voice-template">
                             <div class="llt-card">
                                 <div class="llt-card-head">
@@ -74,6 +74,15 @@
                                 <div class="llt-card-edit" hidden>
                                     <label>인물 이름
                                         <input class="text_pole" type="text" data-voice-name placeholder="이름 또는 원어명과 번역명">
+                                    </label>
+                                    <label>적용 조건
+                                        <select class="text_pole" data-voice-activation>
+                                            <option value="always">항상 적용</option>
+                                            <option value="mention">본문에 이름이 있을 때</option>
+                                        </select>
+                                    </label>
+                                    <label hidden>추가 별칭
+                                        <input class="text_pole" type="text" data-voice-aliases placeholder="원어명, 번역명, 별명 등 쉼표로 구분">
                                     </label>
                                     <label>기본 말투
                                         <textarea class="text_pole" data-voice-style rows="2" placeholder="평소 말투, 호칭, 문장 끝맺음"></textarea>
