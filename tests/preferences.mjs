@@ -127,3 +127,47 @@ test('legacy voices remain readable without mutating settings, with group isolat
     delete ctx.groupId;
     assert.doesNotMatch(instructions(settings, ctx, ''), /polite/);
 });
+
+test('mention cards use literal names and aliases, without activating other speakers', () => {
+    const { settings, ctx, profile } = fixture();
+    profile.voiceCards = [
+        { name: 'Ann (앤)', aliases: 'A.J., 安, アン', activation: 'mention', style: 'bright',
+            listeners: [{ name: 'Clerk', style: 'polite' }] },
+        { name: 'Clerk', activation: 'mention', style: 'quiet', listeners: [] },
+        { name: 'Visitor', activation: 'always', style: 'relaxed', listeners: [] },
+    ];
+    const prompt = text => instructions(settings, ctx, text);
+    for (const source of ['ANN said', '앤이', '安说', 'アンは', 'A.J.', 'Ann에게']) {
+        const result = prompt(source);
+        assert.match(result, /bright.*Clerk.*polite.*relaxed/);
+        assert.doesNotMatch(result, /quiet|A\.J\./);
+    }
+    for (const source of ['', 'Joanne', 'Anna', 'A-J-']) {
+        assert.doesNotMatch(prompt(source), /bright|polite|quiet/);
+        assert.match(prompt(source), /relaxed/);
+    }
+    assert.match(prompt('Ann and the clerk'), /bright.*quiet.*relaxed/);
+    assert.doesNotMatch(prompt('Clerk'), /bright|polite/);
+    profile.voiceCards[0].enabled = false;
+    assert.doesNotMatch(prompt('Ann'), /bright/);
+    profile.voiceEnabled = false;
+    assert.doesNotMatch(prompt('Clerk'), /Dialogue voices/);
+});
+
+test('only the filtered original activates voices on correction, including for cache lookup', () => {
+    const { settings, ctx, profile } = fixture();
+    const card = { name: 'Editor', activation: 'mention', style: 'terse', listeners: [] };
+    profile.voiceCards = [card];
+    ctx.chatMetadata.llmRulePrompt = 'Editor';
+    const source = 'The door opened.';
+    const correction = source + '\n[Translated Text]: Editor';
+    assert.doesNotMatch(instructions(settings, ctx, correction, false, source), /Dialogue voices/);
+    assert.match(instructions(settings, ctx, correction, false, 'Editor'), /terse/);
+    assert.doesNotMatch(instructions(settings, ctx, 'Editor', true), /terse/);
+    const before = variantFor(settings, ctx, source);
+    card.aliases = 'door';
+    assert.notEqual(variantFor(settings, ctx, source), before);
+    card.activation = 'always';
+    card.aliases = '';
+    assert.notEqual(variantFor(settings, ctx, source), before);
+});

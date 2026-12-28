@@ -49,3 +49,18 @@ test('scope only narrows enabled settings and preserves glossary precedence', ()
     ctx.chatMetadata.llmRuleEnabled = settings.translationGlossary.enabled = false;
     assert.equal(render({ character: true, chat: true, voices: true, common: true, local: true }), '');
 });
+
+test('voice matching uses each segment and a frozen copy of the settings', () => {
+    const { settings, ctx } = fixture();
+    const [card] = settings.translationProfiles['char:pilot.png'].voiceCards;
+    Object.assign(card, { activation: 'mention', aliases: 'Captain' });
+    const guide = createTranslationGuide(settings, ctx);
+    card.aliases = 'Commander';
+    card.listeners[0].style = 'new style';
+    assert.match(guide('Captain'), /polite.*casual/);
+    assert.doesNotMatch(guide('Commander'), /Dialogue voices/);
+    assert.match(guide('Pilot'), /polite.*casual/);
+    assert.doesNotMatch(guide('Dawn'), /Dialogue voices/);
+    assert.match(guide('Dawn'), /여명/);
+    assert.doesNotMatch(createTranslationGuide(settings, ctx, { voices: false })('Pilot'), /Dialogue voices/);
+});
